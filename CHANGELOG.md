@@ -19,6 +19,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 [Unreleased]: https://gitlab.com/devnw/zig/wal/-/commits/main
 
+## [0.1.28] - 2026-12-14
+
+### Changed
+
+- Converge the OTel dependency on v0.1.31 for SONNY-6477.
+
 ## [0.1.27] - 2026-11-17
 
 ### Changed
