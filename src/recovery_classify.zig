@@ -21,6 +21,15 @@
 //!   `error.WalAuthFailed`;
 //! - otherwise → `.torn_tail`: the caller truncates at the bad record.
 //!
+//! `error.WalCorrupted` does not prove that synced data was damaged. A group
+//! of records written before one sync may reach the disk in any order, so a
+//! power loss during the group can also leave a bad record with valid ones
+//! after it. Nothing acknowledged need be lost then, but the format does not
+//! record what was synced, so the two cases cannot be told apart and both are
+//! refused. The operator restores from a replica or backup, or accepts the
+//! loss from the bad record onward with `Options.salvage_corrupt_records`
+//! (README, "Crash Recovery").
+//!
 //! The file is never written here.
 
 const std = @import("std");

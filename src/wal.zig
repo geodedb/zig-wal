@@ -926,7 +926,8 @@ pub const WriteAheadLog = struct {
     /// The directory is synced after the rename. If that fails, the new file
     /// is in place but the old one could come back after a power failure,
     /// without the records appended since: the WAL is marked poisoned and
-    /// the error returned.
+    /// `error.WalPoisoned` returned. Any other error means that the file was
+    /// not replaced.
     ///
     /// If the file handle cannot be reopened after either a failed or
     /// successful compaction, the WAL is marked poisoned and subsequent
@@ -979,8 +980,9 @@ pub const WriteAheadLog = struct {
         self.bytes_since_compact = 0;
         self.appends_since_sync = 0; // finalizeTempFile already fsynced (QA-0036)
         atomic.syncDir(self.dir) catch |err| {
+            wal_log.warn("compaction replaced '{s}', but syncing its directory failed: {s}", .{ self.filename, @errorName(err) });
             self.poison();
-            return err;
+            return error.WalPoisoned;
         };
 
         // The file layout changed, so the old checkpoint is stale (PERF-0013).

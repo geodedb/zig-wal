@@ -150,6 +150,28 @@ they fail closed with the same errors and leave the file and the WAL's state
 untouched (SONNY-6620, SONNY-6628). `truncateAfter()` still removes damage that
 lies entirely past its cut point.
 
+### When `init()` returns `WalCorrupted`
+
+The usual cause is damage to stored records. A power loss can look the same:
+when several records are written before one sync (`appendBatch()`,
+`manual_sync`, `sync_every_n`), the disk may store them in any order, so a
+later record can survive while an earlier one does not. Nothing whose sync had
+completed need be lost then, but the WAL cannot tell the two cases apart and
+refuses both. What to do:
+
+1. Copy the WAL file (and its `.ckpt` file, if any) before anything else.
+2. Read the logged warning: it names the byte offset of the bad record and the
+   last LSN before it.
+3. If a replica or backup holds the data, restore from it.
+4. Otherwise compare that LSN with the last one known to be synced or
+   acknowledged, if the application records it elsewhere. If it is not lower,
+   only unacknowledged records are affected. If it is lower or not known,
+   salvage may drop acknowledged records.
+5. To accept that, open the WAL once with `salvage_corrupt_records = true`,
+   then turn the option off again. Everything from the bad record onward is
+   removed from the file. Without a valid record before the bad one, salvage
+   does not apply: only a replica or backup helps.
+
 ### Recovery Checkpoint (PERF-0013)
 
 Enable `Options.checkpoint = true` for O(1) startup on clean shutdown:
