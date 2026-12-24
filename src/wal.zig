@@ -20,6 +20,7 @@ const checkpoint_mod = @import("checkpoint.zig");
 const observability = @import("observability");
 
 const file_ops = @import("file_ops.zig");
+const atomic = @import("atomic.zig");
 
 /// Scoped logger for the WAL engine. Used to surface startup data loss
 /// (recovery truncation) that would otherwise be silent (QA-0079).
@@ -152,6 +153,8 @@ const SerializeChunk = struct {
     ctx: *const ParallelSerializeCtx,
     start: u32,
     end: u32,
+    /// Set by the task; read after the wait group is done.
+    done: bool = false,
 
     fn run(ctx_ptr: *anyopaque, _: *tp.TaskContext) void {
         const self: *SerializeChunk = @ptrCast(@alignCast(ctx_ptr));
@@ -159,6 +162,7 @@ const SerializeChunk = struct {
         while (i < self.end) : (i += 1) {
             serializeOneRecord(self.ctx, i);
         }
+        self.done = true;
     }
 };
 
@@ -191,9 +195,12 @@ pub const WriteAheadLog = struct {
     last_record_start: u64,
     options: Options,
     appends_since_sync: u32,
-    /// When `true` the WAL file handle is invalid and all operations
-    /// will return `error.WalPoisoned`. Set when the file handle cannot
-    /// be reopened after compaction (SEC-0008).
+    /// When `true` the WAL file handle is closed and all operations
+    /// will return `error.WalPoisoned` until the log is opened again. Set
+    /// when the file handle cannot be reopened after compaction (SEC-0008),
+    /// when a failed write cannot be undone, and when a sync fails: what
+    /// the disk holds is unknown then, and a repeated sync can succeed
+    /// without having written it (SONNY-8476).
     poisoned: bool = false,
     /// Internal read-write lock protecting all mutable state (PAR-0005).
     /// Writers (append, appendBatch, sync, compact) acquire exclusive access.
@@ -234,7 +241,13 @@ pub const WriteAheadLog = struct {
         // New POSIX files get owner-only mode 0o600 (SEC-0015).
         const io = std.Io.Threaded.global_single_threaded.io();
         const file = dir.openFile(io, filename, .{ .mode = .read_write }) catch |err| switch (err) {
-            error.FileNotFound => try dir.createFile(io, filename, .{ .read = true, .permissions = file_ops.private_permissions }),
+            error.FileNotFound => created: {
+                const new_file = try dir.createFile(io, filename, .{ .read = true, .permissions = file_ops.private_permissions });
+                errdefer new_file.close(io);
+                // Record syncs do not cover the entry of the file itself.
+                try atomic.syncDir(dir);
+                break :created new_file;
+            },
             else => return err,
         };
         errdefer file.close(std.Io.Threaded.global_single_threaded.io());
@@ -313,6 +326,16 @@ pub const WriteAheadLog = struct {
         if (observability.enabled) {
             replay_span.setIntAttribute("wal.replay.start_lsn", 0) catch {};
             replay_span.setIntAttribute("wal.replay.end_lsn", @intCast(info.last_lsn)) catch {};
+        }
+        // A log cut at a record boundary looks complete. The sidecar of the
+        // last clean shutdown is the only witness.
+        if (options.checkpoint) {
+            if (checkpoint_mod.readCheckpoint(dir, filename)) |ckpt| {
+                if (ckpt.last_lsn > info.last_lsn) wal_log.warn(
+                    "'{s}' ends at LSN {d}, but its last clean shutdown recorded LSN {d}: records are missing",
+                    .{ filename, info.last_lsn, ckpt.last_lsn },
+                );
+            }
         }
 
         // The scan stops at the first record it cannot accept, which is not
@@ -422,6 +445,28 @@ pub const WriteAheadLog = struct {
         }
     }
 
+    /// Close the file and refuse every further operation. `deinit` does not
+    /// close it again (SEC-0037).
+    fn poison(self: *WriteAheadLog) void {
+        self.file.close(std.Io.Threaded.global_single_threaded.io());
+        self.poisoned = true;
+    }
+
+    /// Remove what a failed write left after `pre_write_pos` and put the
+    /// cursor back there, or the next record would follow a gap.
+    fn undoWrite(self: *WriteAheadLog, pre_write_pos: u64) void {
+        self.file.setLength(std.Io.Threaded.global_single_threaded.io(), pre_write_pos) catch return self.poison();
+        file_ops.seekTo(self.file, pre_write_pos) catch return self.poison();
+    }
+
+    fn syncOrPoison(self: *WriteAheadLog) !void {
+        file_ops.syncData(self.file) catch |err| {
+            self.poison();
+            return err;
+        };
+        self.appends_since_sync = 0;
+    }
+
     // -------------------------------------------------------------------------
     // Thread-pool submitter registration
     // -------------------------------------------------------------------------
@@ -467,6 +512,12 @@ pub const WriteAheadLog = struct {
     /// `options.manual_sync` is true — issues an `fsync`.
     ///
     /// Returns the LSN assigned to this record.
+    ///
+    /// A failed write is undone and leaves the log usable. When it cannot be
+    /// undone, or the `fsync` fails, the log refuses all further operations
+    /// with `error.WalPoisoned` until it is opened again; the record, or part
+    /// of a batch, may or may not be found then. This holds for every append
+    /// function.
     /// Thread-safe: acquires internal mutex.
     pub fn append(self: *WriteAheadLog, payload: []const u8) !u64 {
         const span = observability.startWalSpan("append");
@@ -536,8 +587,8 @@ pub const WriteAheadLog = struct {
                 lsn,
                 payload,
             ) catch |err| {
-                // Truncate any partial write to prevent torn records (SEC-0030).
-                self.file.setLength(std.Io.Threaded.global_single_threaded.io(), pre_write_pos) catch {};
+                // Remove any partial write to prevent torn records (SEC-0030).
+                self.undoWrite(pre_write_pos);
                 return err;
             };
             self.file_end += bytes_written;
@@ -545,7 +596,7 @@ pub const WriteAheadLog = struct {
         } else {
             // Plaintext path.
             const bytes_written = record.writeToFile(self.allocator, self.file, lsn, payload) catch |err| {
-                self.file.setLength(std.Io.Threaded.global_single_threaded.io(), pre_write_pos) catch {};
+                self.undoWrite(pre_write_pos);
                 return err;
             };
             self.file_end += bytes_written;
@@ -560,8 +611,7 @@ pub const WriteAheadLog = struct {
         if (!self.options.manual_sync) {
             self.appends_since_sync +|= 1; // Saturating add (SEC-0031).
             if (self.appends_since_sync >= self.options.sync_every_n) {
-                try file_ops.syncData(self.file);
-                self.appends_since_sync = 0;
+                try self.syncOrPoison();
             }
         }
 
@@ -753,12 +803,14 @@ pub const WriteAheadLog = struct {
             }
 
             var wg = self.options.thread_pool.?.waitGroup();
+            // The pool may accept all, some or none of the chunks (shutting
+            // down or queue full); the rest is serialized here.
             if (self.options.thread_pool.?.submitBatch(batch_tasks[0..n], .{ .wait_group = &wg })) |_| {
                 wg.wait();
-            } else |_| {
-                // submitBatch failed (pool shutting down or queue full); fall back to sequential.
-                var i: u32 = 0;
-                while (i < count) : (i += 1) serializeOneRecord(&ctx, i);
+            } else |_| {}
+            for (chunks[0..n]) |*chunk| {
+                if (chunk.done) continue;
+                for (chunk.start..chunk.end) |i| serializeOneRecord(&ctx, i);
             }
         } else {
             // Sequential serialization (original path).
@@ -798,8 +850,8 @@ pub const WriteAheadLog = struct {
         const pre_write_pos = self.file_end;
 
         self.file.writeStreamingAll(std.Io.Threaded.global_single_threaded.io(), buf[0..total_size]) catch |err| {
-            // Truncate any partial write to prevent torn records (SEC-0030).
-            self.file.setLength(std.Io.Threaded.global_single_threaded.io(), pre_write_pos) catch {};
+            // Remove any partial write to prevent torn records (SEC-0030).
+            self.undoWrite(pre_write_pos);
             return err;
         };
 
@@ -822,8 +874,7 @@ pub const WriteAheadLog = struct {
         if (!self.options.manual_sync) {
             self.appends_since_sync +|= @intCast(payloads.len); // Saturating add (SEC-0031).
             if (self.appends_since_sync >= self.options.sync_every_n) {
-                try file_ops.syncData(self.file);
-                self.appends_since_sync = 0;
+                try self.syncOrPoison();
             }
         }
 
@@ -834,6 +885,10 @@ pub const WriteAheadLog = struct {
     ///
     /// Uses POSIX `fdatasync`, or the Windows durable file flush.
     /// Use this when `options.manual_sync` is `true`.
+    ///
+    /// After an error the records since the last successful sync may be lost;
+    /// the log refuses all further operations with `error.WalPoisoned` until
+    /// it is opened again.
     /// Thread-safe: acquires internal mutex.
     pub fn sync(self: *WriteAheadLog) !void {
         // Maps to the otel "wal.commit" span — the durable-write boundary.
@@ -843,8 +898,7 @@ pub const WriteAheadLog = struct {
         self.mu.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
         defer self.mu.unlock(std.Io.Threaded.global_single_threaded.io());
         if (self.poisoned) return error.WalPoisoned;
-        try file_ops.syncData(self.file);
-        self.appends_since_sync = 0;
+        try self.syncOrPoison();
         ok = true;
     }
 
@@ -868,6 +922,11 @@ pub const WriteAheadLog = struct {
     /// rewrites the checkpoint sidecar with `current_lsn` so the sequence
     /// survives a restart without `deinit` (SONNY-6424); otherwise the stale
     /// sidecar is deleted.
+    ///
+    /// The directory is synced after the rename. If that fails, the new file
+    /// is in place but the old one could come back after a power failure,
+    /// without the records appended since: the WAL is marked poisoned and
+    /// the error returned.
     ///
     /// If the file handle cannot be reopened after either a failed or
     /// successful compaction, the WAL is marked poisoned and subsequent
@@ -919,6 +978,10 @@ pub const WriteAheadLog = struct {
         if (self.poisoned) return error.WalPoisoned;
         self.bytes_since_compact = 0;
         self.appends_since_sync = 0; // finalizeTempFile already fsynced (QA-0036)
+        atomic.syncDir(self.dir) catch |err| {
+            self.poison();
+            return err;
+        };
 
         // The file layout changed, so the old checkpoint is stale (PERF-0013).
         // A log that still holds records carries its LSN in them: drop the
@@ -1061,25 +1124,24 @@ pub const WriteAheadLog = struct {
             );
         }
 
-        // Truncate the file and reposition the streaming-write cursor.
+        // Truncate the file. From here on the state describes the shorter
+        // file, whatever fails next.
         try self.file.setLength(io, valid_end);
-        // fdatasync (not full fsync): setLength's size change is data-reachability
-        // metadata, which fdatasync flushes; this matches every other sync site
-        // in the WAL (PERF-0024).
-        try file_ops.syncData(self.file);
-        // The file is already truncated; with the cursor unknown the next
-        // append could land off the record boundary, so poison on failure.
-        file_ops.seekTo(self.file, valid_end) catch |err| {
-            self.file.close(io);
-            self.poisoned = true;
-            return err;
-        };
-
         self.file_end = valid_end;
         self.current_lsn = info.last_lsn;
         self.last_record_start = info.last_record_start;
         self.bytes_since_compact = valid_end;
-        self.appends_since_sync = 0;
+
+        // With the cursor unknown the next append could land off the record
+        // boundary, so poison on failure.
+        file_ops.seekTo(self.file, valid_end) catch |err| {
+            self.poison();
+            return err;
+        };
+        // fdatasync (not full fsync): setLength's size change is data-reachability
+        // metadata, which fdatasync flushes; this matches every other sync site
+        // in the WAL (PERF-0024).
+        try self.syncOrPoison();
 
         // Invalidate checkpoint.
         if (self.options.checkpoint) {

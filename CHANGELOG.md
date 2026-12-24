@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- After a failed sync, or a failed write that cannot be undone, the log returns `WalPoisoned` until it is opened again (SONNY-8476).
+
+### Fixed
+
+- The write position and log state match the file after a failed write, sync, truncation or compaction; new and compacted logs sync their directory; a batch is complete when the thread pool accepts only part of it (SONNY-8476).
+
 ## [0.1.29] - 2026-12-21
 
 ### Changed

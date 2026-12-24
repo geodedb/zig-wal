@@ -78,5 +78,6 @@ test {
     _ = @import("encryption.zig");
     _ = @import("atomic.zig");
     _ = @import("checkpoint.zig");
+    _ = @import("error_state_test.zig");
     _ = @import("crypto_backend_smoke_test.zig");
 }

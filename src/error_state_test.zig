@@ -1,0 +1,310 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2024-2026 CodePros
+
+//! State of the WAL after a failed write, sync, truncation or rename
+//! (SONNY-8476).
+//!
+//! Failures come from the kernel, so production code has no test hook: a
+//! file size limit gives a real partial write, and a seccomp filter on a
+//! helper thread makes chosen system calls fail with EIO on that thread only.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const tp = @import("thread_pool");
+const WriteAheadLog = @import("wal.zig").WriteAheadLog;
+const Options = @import("wal.zig").Options;
+const atomic = @import("atomic.zig");
+
+const testing = std.testing;
+const linux = std.os.linux;
+const NAME = "wal.log";
+const KEY: [32]u8 = @splat(0x5A);
+
+fn testIo() std.Io {
+    return std.Io.Threaded.global_single_threaded.io();
+}
+
+/// A system call that fails with EIO. With `flag`, only calls whose third
+/// argument has that bit.
+const Fault = struct { nr: linux.SYS, flag: u32 = 0 };
+
+/// Opening a directory for reading, as `atomic.syncDir` does.
+const dir_open: Fault = .{ .nr = .openat, .flag = @bitCast(linux.O{ .DIRECTORY = true }) };
+
+const SockFilter = extern struct { code: u16, jt: u8, jf: u8, k: u32 };
+const SockFprog = extern struct { len: u16, filter: [*]const SockFilter };
+
+fn installFault(fault: Fault) !void {
+    const eio: u32 = 0x0005_0000 | @as(u32, @intFromEnum(linux.E.IO));
+    const allow: u32 = 0x7FFF_0000;
+    const nr: u32 = @intCast(@intFromEnum(fault.nr));
+    const any = [_]SockFilter{
+        .{ .code = 0x20, .jt = 0, .jf = 0, .k = 0 }, // load the call number
+        .{ .code = 0x15, .jt = 0, .jf = 1, .k = nr },
+        .{ .code = 0x06, .jt = 0, .jf = 0, .k = eio },
+        .{ .code = 0x06, .jt = 0, .jf = 0, .k = allow },
+    };
+    const flagged = [_]SockFilter{
+        .{ .code = 0x20, .jt = 0, .jf = 0, .k = 0 },
+        .{ .code = 0x15, .jt = 0, .jf = 3, .k = nr },
+        .{ .code = 0x20, .jt = 0, .jf = 0, .k = 16 + 2 * 8 }, // third argument
+        .{ .code = 0x45, .jt = 0, .jf = 1, .k = fault.flag },
+        .{ .code = 0x06, .jt = 0, .jf = 0, .k = eio },
+        .{ .code = 0x06, .jt = 0, .jf = 0, .k = allow },
+    };
+    const prog: SockFprog = if (fault.flag == 0)
+        .{ .len = any.len, .filter = &any }
+    else
+        .{ .len = flagged.len, .filter = &flagged };
+    if (linux.errno(linux.prctl(38, 1, 0, 0, 0)) != .SUCCESS) return error.SkipZigTest; // PR_SET_NO_NEW_PRIVS
+    if (linux.errno(linux.prctl(22, 2, @intFromPtr(&prog), 0, 0)) != .SUCCESS) return error.SkipZigTest; // PR_SET_SECCOMP
+}
+
+const Op = union(enum) {
+    append: []const u8,
+    batch: []const []const u8,
+    sync,
+    truncate_after: u64,
+    compact: u64,
+
+    fn run(op: Op, wal: *WriteAheadLog) anyerror!void {
+        switch (op) {
+            .append => |payload| _ = try wal.append(payload),
+            .batch => |payloads| _ = try wal.appendBatch(payloads),
+            .sync => try wal.sync(),
+            .truncate_after => |lsn| try wal.truncateAfter(lsn),
+            .compact => |lsn| try wal.compact(lsn),
+        }
+    }
+};
+
+/// Run `op` while `fault` is in force and return its result.
+fn runWithFault(fault: Fault, op: Op, wal: *WriteAheadLog) !anyerror!void {
+    const Worker = struct {
+        fn run(f: Fault, o: Op, w: *WriteAheadLog, setup: *anyerror!void, result: *anyerror!void) void {
+            setup.* = installFault(f);
+            setup.* catch return;
+            result.* = o.run(w);
+        }
+    };
+    var setup: anyerror!void = {};
+    var result: anyerror!void = {};
+    const t = try std.Thread.spawn(.{}, Worker.run, .{ fault, op, wal, &setup, &result });
+    t.join();
+    try setup;
+    return result;
+}
+
+/// Limits the size of files this process writes; SIGXFSZ is ignored, so a
+/// write past the limit is cut short and the next one fails with EFBIG.
+const SizeLimit = struct {
+    old: std.posix.rlimit,
+    old_action: std.posix.Sigaction,
+
+    fn set(bytes: u64) !SizeLimit {
+        var self: SizeLimit = .{ .old = try std.posix.getrlimit(.FSIZE), .old_action = undefined };
+        const ignore: std.posix.Sigaction = .{ .handler = .{ .handler = std.posix.SIG.IGN }, .mask = std.posix.sigemptyset(), .flags = 0 };
+        std.posix.sigaction(.XFSZ, &ignore, &self.old_action);
+        try std.posix.setrlimit(.FSIZE, .{ .cur = bytes, .max = self.old.max });
+        return self;
+    }
+
+    fn restore(self: *const SizeLimit) void {
+        std.posix.setrlimit(.FSIZE, self.old) catch @panic("cannot restore RLIMIT_FSIZE");
+        std.posix.sigaction(.XFSZ, &self.old_action, null);
+    }
+};
+
+fn expectRecords(dir: std.Io.Dir, options: Options, expected: []const []const u8) !void {
+    var wal = try WriteAheadLog.init(testing.allocator, dir, NAME, options);
+    defer wal.deinit();
+    var it = try wal.iterator(0);
+    defer it.deinit();
+    for (expected) |payload| {
+        var entry = (try it.next()) orelse return error.MissingRecord;
+        defer entry.deinit();
+        try testing.expectEqualSlices(u8, payload, entry.payload);
+    }
+    try testing.expect(try it.next() == null);
+}
+
+const big: [600]u8 = @splat('b');
+
+test "error state: appends after a partial write stay readable" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const ops = [_]Op{ .{ .append = &big }, .{ .batch = &.{ "x", &big } } };
+    for (ops) |op| for ([_]?[32]u8{ null, KEY }) |key| {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const options: Options = .{ .encryption_key = key };
+        {
+            var wal = try WriteAheadLog.init(testing.allocator, tmp.dir, NAME, options);
+            defer wal.deinit();
+            _ = try wal.append("first");
+            {
+                const limit = try SizeLimit.set(300);
+                defer limit.restore();
+                try testing.expectError(error.FileTooBig, op.run(&wal));
+            }
+            try testing.expectEqual(@as(u64, 2), try wal.append("second"));
+            try wal.sync();
+        }
+        try expectRecords(tmp.dir, options, &.{ "first", "second" });
+    };
+}
+
+test "error state: a partial write that cannot be undone closes the log" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    for ([_]linux.SYS{ .ftruncate, .lseek }) |nr| {
+        // Complete records of the batch before the partial one would stay.
+        for ([_]Op{ .{ .append = &big }, .{ .batch = &.{ &big, "x" } } }) |op| {
+            var tmp = testing.tmpDir(.{});
+            defer tmp.cleanup();
+            {
+                var wal = try WriteAheadLog.init(testing.allocator, tmp.dir, NAME, .{});
+                defer wal.deinit();
+                _ = try wal.append("first");
+                {
+                    const limit = try SizeLimit.set(300);
+                    defer limit.restore();
+                    try testing.expectError(error.FileTooBig, try runWithFault(.{ .nr = nr }, op, &wal));
+                }
+                try testing.expectError(error.WalPoisoned, wal.append("second"));
+            }
+            try expectRecords(tmp.dir, .{}, &.{"first"});
+        }
+    }
+}
+
+test "error state: a failed sync closes the log" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    for ([_]Op{ .sync, .{ .append = "second" }, .{ .batch = &.{ "second", "third" } } }) |op| {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var wal = try WriteAheadLog.init(testing.allocator, tmp.dir, NAME, .{});
+        defer wal.deinit();
+        _ = try wal.append("first");
+        try testing.expectError(error.InputOutput, try runWithFault(.{ .nr = .fdatasync }, op, &wal));
+        // A second sync could succeed although the first one lost pages.
+        try testing.expectError(error.WalPoisoned, wal.sync());
+        try testing.expectError(error.WalPoisoned, wal.append("later"));
+        try testing.expectError(error.WalPoisoned, wal.appendBatch(&.{"later"}));
+        try testing.expectError(error.WalPoisoned, wal.truncateAfter(1));
+        try testing.expectError(error.WalPoisoned, wal.compact(1));
+    }
+}
+
+test "error state: truncateAfter with a failed sync leaves a readable log" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const options: Options = .{ .checkpoint = true };
+    {
+        var wal = try WriteAheadLog.init(testing.allocator, tmp.dir, NAME, options);
+        defer wal.deinit();
+        for ([_][]const u8{ "a", "b", "c" }) |p| _ = try wal.append(p);
+        try testing.expectError(error.InputOutput, try runWithFault(.{ .nr = .fdatasync }, .{ .truncate_after = 1 }, &wal));
+        try testing.expectEqual(@as(u64, 1), wal.currentLsn());
+        try testing.expectError(error.WalPoisoned, wal.append("later"));
+    }
+    try expectRecords(tmp.dir, options, &.{"a"});
+}
+
+test "error state: compaction syncs the directory after the rename" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    // Keep one record, and none.
+    for ([_]u64{ 2, 3 }) |up_to| for ([_]bool{ false, true }) |checkpoint| {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const options: Options = .{ .checkpoint = checkpoint };
+        {
+            var wal = try WriteAheadLog.init(testing.allocator, tmp.dir, NAME, options);
+            defer wal.deinit();
+            for ([_][]const u8{ "a", "b", "c" }) |p| _ = try wal.append(p);
+            const result = try runWithFault(dir_open, .{ .compact = up_to }, &wal);
+            try testing.expect(std.meta.isError(result));
+            // The old file could come back without what is appended now.
+            try testing.expectError(error.WalPoisoned, wal.append("later"));
+        }
+        const all = [_][]const u8{"c"};
+        try expectRecords(tmp.dir, options, if (up_to == 3) &.{} else &all);
+    };
+}
+
+test "error state: creating a log syncs the directory" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const Worker = struct {
+        fn run(dir: std.Io.Dir, setup: *anyerror!void, result: *anyerror!void) void {
+            setup.* = installFault(dir_open);
+            setup.* catch return;
+            var wal = WriteAheadLog.init(testing.allocator, dir, NAME, .{}) catch |err| {
+                result.* = err;
+                return;
+            };
+            wal.deinit();
+        }
+    };
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var setup: anyerror!void = {};
+    var result: anyerror!void = {};
+    const t = try std.Thread.spawn(.{}, Worker.run, .{ tmp.dir, &setup, &result });
+    t.join();
+    try setup;
+    try testing.expect(std.meta.isError(result));
+}
+
+test "error state: a temp file left by a stopped compaction is harmless" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    {
+        var wal = try WriteAheadLog.init(testing.allocator, tmp.dir, NAME, .{});
+        defer wal.deinit();
+        for ([_][]const u8{ "a", "b", "c" }) |p| _ = try wal.append(p);
+    }
+    try tmp.dir.writeFile(testIo(), .{ .sub_path = NAME ++ ".tmp", .data = "partial copy" });
+    {
+        var wal = try WriteAheadLog.init(testing.allocator, tmp.dir, NAME, .{});
+        defer wal.deinit();
+        try wal.compact(1);
+    }
+    try expectRecords(tmp.dir, .{}, &.{ "b", "c" });
+}
+
+test "error state: a batch is complete when the pool accepts only part of it" {
+    var pool = try tp.ThreadPool.init(testing.allocator, .{ .max_threads = 1, .queue_capacity = 8 });
+    defer pool.deinit();
+    const Blocker = struct {
+        started: std.atomic.Value(bool) = .init(false),
+        release: std.atomic.Value(bool) = .init(false),
+
+        fn task(ctx: *anyopaque, _: *tp.TaskContext) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.started.store(true, .release);
+            while (!self.release.load(.acquire)) std.Thread.yield() catch {};
+        }
+
+        fn releaseSoon(self: *@This()) void {
+            testIo().sleep(.fromMilliseconds(100), .awake) catch {};
+            self.release.store(true, .release);
+        }
+    };
+    var blocker: Blocker = .{};
+    _ = try pool.submit(Blocker.task, &blocker, .{});
+    while (!blocker.started.load(.acquire)) std.Thread.yield() catch {};
+
+    var texts: [64][8]u8 = undefined;
+    var payloads: [64][]const u8 = undefined;
+    for (&texts, &payloads, 0..) |*text, *payload, i| payload.* = try std.fmt.bufPrint(text, "rec-{d}", .{i});
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    {
+        var wal = try WriteAheadLog.init(testing.allocator, tmp.dir, NAME, .{ .thread_pool = &pool });
+        defer wal.deinit();
+        const t = try std.Thread.spawn(.{}, Blocker.releaseSoon, .{&blocker});
+        defer t.join();
+        _ = try wal.appendBatch(&payloads);
+    }
+    try expectRecords(tmp.dir, .{}, &payloads);
+}
