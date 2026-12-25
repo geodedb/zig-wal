@@ -80,5 +80,6 @@ test {
     _ = @import("checkpoint.zig");
     _ = @import("checkpoint_anchor_test.zig");
     _ = @import("error_state_test.zig");
+    _ = @import("iterator_damage_test.zig");
     _ = @import("crypto_backend_smoke_test.zig");
 }

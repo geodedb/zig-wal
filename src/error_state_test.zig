@@ -227,6 +227,7 @@ test "error state: a failed sync closes the log" {
         try testing.expectError(error.WalPoisoned, wal.appendBatch(&.{"later"}));
         try testing.expectError(error.WalPoisoned, wal.truncateAfter(1));
         try testing.expectError(error.WalPoisoned, wal.compact(1));
+        try testing.expectError(error.WalPoisoned, wal.iterator(0));
     }
 }
 

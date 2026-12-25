@@ -1194,32 +1194,30 @@ pub const WriteAheadLog = struct {
     ///
     /// The iterator uses an independent file handle so it does not disturb the
     /// write position.  Call `Iterator.deinit` when done.
-    /// Thread-safe: acquires shared lock briefly to snapshot configuration (PAR-0005).
+    /// Thread-safe: acquires shared lock briefly to open the file (PAR-0005).
     ///
-    /// **Consistency (SEC-0048):** the returned `Iterator` does NOT hold the
-    /// WAL lock for its lifetime — it reads its own file handle positionally and
-    /// only the brief snapshot above is locked. Concurrent `append` (extends the
-    /// file) and `truncateAfter` (shrinks the live inode in place) are therefore
-    /// NOT serialized against an in-flight iteration: a record visible on one
-    /// `next()` may be gone on the next, and records appended after the iterator
-    /// was created may or may not be observed. This is memory-safe — the kernel
-    /// serializes `read` against `ftruncate`, and short/torn reads return a clean
-    /// `null` stop — but it is not a point-in-time snapshot. A concurrent
-    /// `compact` is unaffected: it swaps in a new inode via rename, so the
-    /// iterator's open handle keeps reading the original (now-unlinked) file to
-    /// completion. If you need read-during-mutate consistency, coordinate
-    /// externally (e.g. drain iterators before truncating).
+    /// `next` returns `null` only at the end and `error.WalCorrupted` for
+    /// anything else that is not a valid record (SONNY-8476).
+    ///
+    /// **Consistency (SEC-0048):** the iterator covers the records the log had
+    /// when it was opened. It does not hold the WAL lock afterwards. Records
+    /// appended later are not returned and do not disturb it. `compact` puts a
+    /// new file in place, so the iterator goes on reading the old one.
+    /// `truncateAfter`, and a failed sync, cut the file in place: an iterator
+    /// that has not read the removed records yet reports `error.WalCorrupted`.
+    /// Drain iterators before truncating.
     pub fn iterator(self: *WriteAheadLog, from_lsn: u64) !Iterator {
-        self.mu.lockSharedUncancelable(std.Io.Threaded.global_single_threaded.io());
-        const enc_key = if (self.options.encryption_key) |k| k else null;
-        self.mu.unlockShared(std.Io.Threaded.global_single_threaded.io());
-        const read_file = try self.dir.openFile(std.Io.Threaded.global_single_threaded.io(), self.filename, .{ .mode = .read_only });
-        return Iterator.init(
-            self.allocator,
-            read_file,
-            from_lsn,
-            enc_key,
-        );
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.mu.lockSharedUncancelable(io);
+        defer self.mu.unlockShared(io);
+        if (self.poisoned) return error.WalPoisoned;
+        const read_file = try self.dir.openFile(io, self.filename, .{ .mode = .read_only });
+        errdefer read_file.close(io);
+        var it = try Iterator.init(self.allocator, read_file, from_lsn, self.options.encryption_key);
+        // Not the length of the file: records are written under the lock, but
+        // the file can be shorter or longer than the log if others change it.
+        it._end = self.file_end;
+        return it;
     }
 
     /// A forward iterator over WAL records (extracted to iterator.zig — QA-0001).

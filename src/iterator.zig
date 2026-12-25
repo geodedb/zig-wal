@@ -48,9 +48,18 @@ pub const Iterator = struct {
     allocator: std.mem.Allocator,
     /// Records with LSN <= this value are silently skipped.
     from_lsn: u64,
-    /// Set to `true` when EOF or corruption is hit; all subsequent
-    /// `next` calls return `null`.
+    /// Set to `true` at the end of the log; all subsequent `next` calls
+    /// return `null`.
     _done: bool,
+    /// Set when damage was found; all subsequent `next` calls report it.
+    _damaged: bool = false,
+    /// File offset of the next record, and the end of the log.
+    _pos: u64 = 0,
+    _end: u64,
+    /// LSN of the record before `_pos`, or null before the first one.
+    _last_lsn: ?u64 = null,
+    /// The reader is not at `_pos` after an error; go back before reading on.
+    _reseek: bool = false,
     /// Copy of the encryption key, or `null` for plaintext WALs.
     encryption_key: ?[32]u8,
     /// Reusable buffer for encrypted blob reads — avoids per-record
@@ -63,13 +72,17 @@ pub const Iterator = struct {
     _file_reader: std.Io.File.Reader,
 
     /// Create an iterator with a heap-allocated I/O buffer for buffered reads.
+    /// The log ends where `file` ends now. `deinit` closes `file`; after an
+    /// error it stays with the caller.
     pub fn init(allocator: std.mem.Allocator, file: std.Io.File, from_lsn: u64, encryption_key: ?[32]u8) !Iterator {
+        const end = try file.length(std.Io.Threaded.global_single_threaded.io());
         const io_buf = try allocator.alloc(u8, IO_BUF_SIZE);
         return .{
             ._file = file,
             .allocator = allocator,
             .from_lsn = from_lsn,
             ._done = false,
+            ._end = end,
             .encryption_key = encryption_key,
             ._io_buf = io_buf,
             ._file_reader = file.reader(std.Io.Threaded.global_single_threaded.io(), io_buf),
@@ -94,145 +107,142 @@ pub const Iterator = struct {
         }
     };
 
-    /// Advance to the next record and return it, or `null` at EOF.
+    /// Advance to the next record and return it, or `null` at the end of the
+    /// log, which is where it ended when the iterator was created.
     ///
-    /// Records with `lsn <= from_lsn` are skipped silently.
+    /// Records with `lsn <= from_lsn` are checked like the others and skipped.
     ///
-    /// - Returns `null` on EOF (clean end of file).
-    /// - Returns `null` on torn writes (incomplete read).
-    /// - Returns `null` on CRC mismatch (on-disk corruption).
-    /// - Propagates all other I/O errors to the caller.
+    /// - Returns `error.WalCorrupted`, now and on every later call, if the
+    ///   bytes before the end are not a sequence of valid records with rising
+    ///   LSNs (SONNY-8476). Entries returned before remain valid.
+    /// - Any other error (out of memory, I/O) leaves the iterator in front of
+    ///   the same record, so `next` may be called again.
     pub fn next(self: *Iterator) !?Entry {
+        if (self._damaged) return error.WalCorrupted;
         if (self._done) return null;
 
+        while (self._pos < self._end) {
+            if (self._reseek) {
+                try self._file_reader.seekTo(self._pos);
+                self._reseek = false;
+            }
+            const entry = self.readRecord() catch |err| {
+                if (err == error.WalCorrupted) self._damaged = true;
+                self._reseek = true;
+                return err;
+            };
+            if (entry) |e| return e;
+        }
+        self._done = true;
+        return null;
+    }
+
+    /// Read the record at `_pos` and move past it. Returns null if its LSN is
+    /// not above `from_lsn`.
+    fn readRecord(self: *Iterator) !?Entry {
         // All reads go through the buffered source (PERF-0021).
         const source = BufferedSource{ .reader = &self._file_reader.interface };
 
-        while (true) {
-            // Peek at DETECT_PEEK_SIZE bytes to detect encrypted vs plaintext (QA-0014).
-            var peek_buf: [encryption.DETECT_PEEK_SIZE]u8 = undefined;
-            const peek_n = try source.readAll(&peek_buf);
-            if (peek_n < encryption.DETECT_PEEK_SIZE) {
-                self._done = true;
-                return null; // clean EOF or torn header
-            }
+        // Peek at DETECT_PEEK_SIZE bytes to detect encrypted vs plaintext (QA-0014).
+        var peek_buf: [encryption.DETECT_PEEK_SIZE]u8 = undefined;
+        if (try source.readAll(&peek_buf) < peek_buf.len) return error.WalCorrupted;
 
-            if (self.encryption_key != null and encryption.isEncrypted(&peek_buf)) {
-                // ── Encrypted record path ──────────────────────────────
-                const entry = self.readEncryptedEntry(source, &peek_buf) catch |err| switch (err) {
-                    error.InvalidEncryptedRecord,
-                    error.DecryptionFailed,
-                    error.InvalidRecord,
-                    error.CrcMismatch,
-                    => {
-                        self._done = true;
-                        return null;
-                    },
-                    else => return err,
-                };
-                if (entry == null) {
-                    self._done = true;
-                    return null;
-                }
-                const e = entry.?;
-
-                if (e.lsn <= self.from_lsn) {
-                    // Skipped record — payload was not duped (PERF-0012). The
-                    // reusable blob buffer is NOT freed here; it is retained for
-                    // the next record and secureZero'd + freed once in deinit
-                    // (PERF-0020). The skipped Entry carries an empty payload, so
-                    // there is nothing to free for it.
-                    continue;
-                }
-                return e;
-            } else if (self.encryption_key != null) {
-                // SEC-0038: encryption key is configured but record lacks
-                // magic bytes — reject to prevent plaintext record injection.
-                self._done = true;
-                return null;
-            } else {
-                // ── Plaintext record path (no encryption key) ─────────
-                // The peek bytes are the standard record header.
-                const hdr_info = record.HeaderInfo{
-                    .lsn = std.mem.readInt(u64, peek_buf[0..8], .little),
-                    .payload_len = std.mem.readInt(u32, peek_buf[8..12], .little),
-                };
-
-                // Reject unreasonably large records to prevent issues (SEC-0004).
-                if (@as(usize, hdr_info.payload_len) + record.HEADER_SIZE + record.CRC_SIZE > record.MAX_RECORD_SIZE) {
-                    self._done = true;
-                    return null;
-                }
-
-                // Skip records below the requested LSN by discarding
-                // payload + CRC through the buffer (PERF-0007/PERF-0021).
-                if (hdr_info.lsn <= self.from_lsn) {
-                    try self._file_reader.interface.discardAll(@as(usize, hdr_info.payload_len) + record.CRC_SIZE);
-                    continue;
-                }
-
-                const maybe_payload = record.readPayloadAndVerify(
-                    self.allocator,
-                    source,
-                    hdr_info,
-                    peek_buf,
-                ) catch |err| switch (err) {
-                    error.CrcMismatch => {
-                        self._done = true;
-                        return null;
-                    },
-                    else => return err,
-                };
-                if (maybe_payload == null) {
-                    self._done = true;
-                    return null;
-                }
-
-                return Entry{
-                    .lsn = hdr_info.lsn,
-                    .payload = maybe_payload.?,
-                    .allocator = self.allocator,
-                };
-            }
+        if (self.encryption_key != null) {
+            // SEC-0038: a record without the magic bytes is refused, to
+            // prevent plaintext record injection.
+            if (!encryption.isEncrypted(&peek_buf)) return error.WalCorrupted;
+            return self.readEncryptedEntry(source, &peek_buf) catch |err| switch (err) {
+                error.InvalidEncryptedRecord,
+                error.DecryptionFailed,
+                error.InvalidRecord,
+                error.CrcMismatch,
+                => error.WalCorrupted,
+                else => err,
+            };
         }
+
+        // The peek bytes are the standard record header.
+        const header = record.HeaderInfo{
+            .lsn = std.mem.readInt(u64, peek_buf[0..8], .little),
+            .payload_len = std.mem.readInt(u32, peek_buf[8..12], .little),
+        };
+        const size = @as(u64, header.payload_len) + record.HEADER_SIZE + record.CRC_SIZE;
+        // Reject unreasonably large records to prevent issues (SEC-0004).
+        if (size > record.MAX_RECORD_SIZE) return error.WalCorrupted;
+
+        // Skipped records are checked in the read buffer, without a copy
+        // (PERF-0007/PERF-0021).
+        if (header.lsn <= self.from_lsn) {
+            try self.checkSkipped(&peek_buf, header.payload_len);
+            try self.advance(header.lsn, size);
+            return null;
+        }
+
+        if (size > self._end - self._pos) return error.WalCorrupted;
+        const payload = (record.readPayloadAndVerify(self.allocator, source, header, peek_buf) catch |err| switch (err) {
+            error.CrcMismatch => return error.WalCorrupted,
+            else => return err,
+        }) orelse return error.WalCorrupted;
+        errdefer self.allocator.free(payload);
+        try self.advance(header.lsn, size);
+        return .{ .lsn = header.lsn, .payload = payload, .allocator = self.allocator };
+    }
+
+    /// Move past a valid record.
+    fn advance(self: *Iterator, lsn: u64, size: u64) !void {
+        if (size > self._end - self._pos) return error.WalCorrupted;
+        if (self._last_lsn) |last| if (lsn <= last) return error.WalCorrupted;
+        self._last_lsn = lsn;
+        self._pos += size;
+    }
+
+    fn checkSkipped(self: *Iterator, header: *const [record.HEADER_SIZE]u8, payload_len: u32) !void {
+        const reader = &self._file_reader.interface;
+        var crc = std.hash.crc.Crc32IsoHdlc.init();
+        crc.update(header);
+        var left: usize = payload_len;
+        while (left > 0) {
+            const chunk = reader.peekGreedy(1) catch |err| return skipError(err);
+            const n = @min(left, chunk.len);
+            crc.update(chunk[0..n]);
+            reader.toss(n);
+            left -= n;
+        }
+        const stored = reader.takeArray(record.CRC_SIZE) catch |err| return skipError(err);
+        if (std.mem.readInt(u32, stored, .little) != crc.final()) return error.WalCorrupted;
+    }
+
+    fn skipError(err: std.Io.Reader.Error) error{ WalCorrupted, ReadFailed } {
+        return switch (err) {
+            error.EndOfStream => error.WalCorrupted,
+            error.ReadFailed => error.ReadFailed,
+        };
     }
 
     /// Read a single encrypted record, given the DETECT_PEEK_SIZE-byte peek
-    /// that was already consumed from the file.
+    /// that was already consumed from the file. Returns null if it is skipped.
     ///
     /// Uses shared readEncryptedBlob (QA-0002) + in-place decryption (PERF-0004).
     fn readEncryptedEntry(self: *Iterator, source: BufferedSource, peek_buf: *const [encryption.DETECT_PEEK_SIZE]u8) !?Entry {
         // Read full encrypted blob using the reusable-buffer reader (PERF-0020).
         // The buffer is grown only when a larger blob is encountered; it is
         // freed once in `deinit`, not per-record.
-        const blob_result = try encryption.readEncryptedBlobReuse(self.allocator, source, peek_buf, &self._reuse_buf) orelse return null;
-        const blob_buf = blob_result.blob;
+        const blob_result = try encryption.readEncryptedBlobReuse(self.allocator, source, peek_buf, &self._reuse_buf) orelse return error.WalCorrupted;
 
-        // Decrypt in-place — plaintext overwrites ciphertext region of blob_buf.
-        const key = &self.encryption_key.?;
-        const plaintext = try encryption.decryptRecordInPlace(key, blob_buf);
+        // Decrypt in-place — plaintext overwrites ciphertext region of the blob.
+        const plaintext = try encryption.decryptRecordInPlace(&self.encryption_key.?, blob_result.blob);
 
         // Deserialize the inner record from the in-place plaintext.
         const rec = try record.deserialize(plaintext);
 
         // Check LSN before duping payload to avoid unnecessary alloc+free
         // for records that will be skipped (PERF-0012).
-        if (rec.lsn <= self.from_lsn) {
-            return Entry{
-                .lsn = rec.lsn,
-                .payload = &.{}, // empty — caller must not use payload for skipped entries
-                .allocator = self.allocator,
-            };
-        }
+        const payload: ?[]u8 = if (rec.lsn <= self.from_lsn) null else try self.allocator.dupe(u8, rec.payload);
+        errdefer if (payload) |p| self.allocator.free(p);
+        try self.advance(rec.lsn, blob_result.total_on_disk);
 
-        // Copy only the payload out; reuse_buf stays alive for the next record.
-        const payload_copy = try self.allocator.dupe(u8, rec.payload);
-
-        return Entry{
-            .lsn = rec.lsn,
-            .payload = payload_copy,
-            .allocator = self.allocator,
-        };
+        // Only the payload is copied; reuse_buf stays alive for the next record.
+        return .{ .lsn = rec.lsn, .payload = payload orelse return null, .allocator = self.allocator };
     }
 
     /// Close the read-only file handle, free the reusable blob buffer and
@@ -376,7 +386,7 @@ test "iterator: from_lsn filtering skips records at or below threshold" {
     try std.testing.expect(iter._done);
 }
 
-test "iterator: corrupt CRC stops iteration" {
+test "iterator: corrupt CRC is an error" {
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -410,15 +420,12 @@ test "iterator: corrupt CRC stops iteration" {
     try std.testing.expectEqual(@as(u64, 1), entry.lsn);
     try std.testing.expectEqualSlices(u8, "good", entry.payload);
 
-    // Second entry hits the corrupt CRC — returns null.
-    try std.testing.expect(try iter.next() == null);
-    // done flag must be set.
-    try std.testing.expect(iter._done);
-    // All subsequent calls also return null.
-    try std.testing.expect(try iter.next() == null);
+    // Second entry hits the corrupt CRC, on every call.
+    try std.testing.expectError(error.WalCorrupted, iter.next());
+    try std.testing.expectError(error.WalCorrupted, iter.next());
 }
 
-test "iterator: oversized payload_len stops iteration (SEC-0004/QA-0024)" {
+test "iterator: oversized payload_len is an error (SEC-0004/QA-0024)" {
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -444,9 +451,8 @@ test "iterator: oversized payload_len stops iteration (SEC-0004/QA-0024)" {
     defer entry.deinit();
     try std.testing.expectEqual(@as(u64, 1), entry.lsn);
 
-    // Second "record" with oversized payload should return null
-    try std.testing.expect(try iter.next() == null);
-    try std.testing.expect(iter._done);
+    // Second "record" has an oversized payload.
+    try std.testing.expectError(error.WalCorrupted, iter.next());
 }
 
 test "iterator: plaintext record rejected when encryption key is set (SEC-0038)" {
@@ -472,7 +478,5 @@ test "iterator: plaintext record rejected when encryption key is set (SEC-0038)"
     var iter = try Iterator.init(allocator, rf, 0, key);
     defer iter.deinit();
 
-    // First call returns null — plaintext rejected.
-    try std.testing.expect(try iter.next() == null);
-    try std.testing.expect(iter._done);
+    try std.testing.expectError(error.WalCorrupted, iter.next());
 }

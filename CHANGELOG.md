@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - With `checkpoint`, `compact` and `truncateAfter` return an error and leave the file as it is when they would empty the log and cannot record its last LSN (SONNY-8476).
 - A failed sync removes the records since the last successful one where possible, and `currentLsn` returns the LSN of that sync (SONNY-8476).
 - `init` syncs the recovered file and its directory and returns an error if that fails; `deinit` with `checkpoint` syncs the log first and writes no checkpoint if that fails (SONNY-8476).
+- `Iterator.next` returns `WalCorrupted` for damage, also in skipped records, and `null` only at the end the log had when the iterator was opened; `iterator` returns `WalPoisoned` after a failed sync (SONNY-8476).
 
 ### Fixed
 
