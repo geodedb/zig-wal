@@ -259,66 +259,36 @@ pub const WriteAheadLog = struct {
         const replay_span = observability.startWalSpan("replay");
         var replay_ok = false;
         defer observability.endWalSpan(replay_span, replay_ok, 0);
+        const checkpoint = if (options.checkpoint) checkpoint_mod.readCheckpoint(dir, filename) else null;
+        const scan_key: ?*const [32]u8 = if (options.encryption_key) |*key| key else null;
         const info = blk: {
-            if (options.checkpoint) {
-                if (checkpoint_mod.readCheckpoint(dir, filename)) |ckpt| {
-                    // Re-validate the checkpoint's boundary against the actual
-                    // file before trusting the unscanned prefix. A stale,
-                    // cross-WAL, or forged checkpoint whose valid_end does not
-                    // land on a real intact record (matching last_lsn, CRC/AEAD)
-                    // is rejected here, forcing a full scan rather than letting
-                    // recovery start mid-prefix and truncate valid data
-                    // (SEC-0044/SEC-0045/SEC-0046).
-                    const boundary_ok = recovery_mod.validateCheckpointBoundary(
-                        allocator,
-                        file,
-                        if (options.encryption_key) |*key| key else null,
-                        ckpt.last_lsn,
-                        ckpt.valid_end,
-                        ckpt.last_record_start,
-                    );
-                    if (!boundary_ok) {
-                        break :blk if (options.encryption_key) |*key|
-                            try recovery_mod.recoverWithKey(allocator, file, key)
-                        else
-                            try recovery_mod.recover(allocator, file);
-                    }
-                    const start = recovery_mod.RecoveryInfo{
+            if (checkpoint) |ckpt| {
+                // Re-validate the checkpoint's boundary against the actual
+                // file before trusting the unscanned prefix. A stale,
+                // cross-WAL, or forged checkpoint whose valid_end does not
+                // land on a real intact record (matching last_lsn, CRC/AEAD)
+                // is rejected here, forcing a full scan rather than letting
+                // recovery start mid-prefix and truncate valid data
+                // (SEC-0044/SEC-0045/SEC-0046).
+                if (recovery_mod.validateCheckpointBoundary(
+                    allocator,
+                    file,
+                    scan_key,
+                    ckpt.last_lsn,
+                    ckpt.valid_end,
+                    ckpt.last_record_start,
+                )) {
+                    // Any bytes past the result's valid_end are classified
+                    // below. An error here falls through to the full scan.
+                    if (recovery_mod.recoverFromWithKey(allocator, file, .{
                         .last_lsn = ckpt.last_lsn,
                         .valid_end = ckpt.valid_end,
                         .record_count = ckpt.record_count,
                         .last_record_start = ckpt.last_record_start,
-                    };
-                    const inc = if (options.encryption_key) |*key|
-                        recovery_mod.recoverFromWithKey(allocator, file, start, key)
-                    else
-                        recovery_mod.recoverFrom(allocator, file, start);
-                    if (inc) |result| {
-                        // The earlier validateCheckpointBoundary call already
-                        // proved ckpt.valid_end lands on a real, intact record
-                        // boundary in this file, so a forged/mid-record checkpoint
-                        // never reaches here (it forces a full scan above). The
-                        // old SEC-NEW-3 "zero new records but file grew → full
-                        // scan" guard — and its second file.stat() — is therefore
-                        // redundant and was removed (PERF-0025). Any bytes past
-                        // result.valid_end are torn/corrupt and init() correctly
-                        // truncates them. Covered by the "forged boundary is
-                        // rejected" test.
-                        break :blk result;
-                    } else |_| {
-                        // CheckpointStale or other error — fall through to full scan.
-                        break :blk if (options.encryption_key) |*key|
-                            try recovery_mod.recoverWithKey(allocator, file, key)
-                        else
-                            try recovery_mod.recover(allocator, file);
-                    }
+                    }, scan_key)) |result| break :blk result else |_| {}
                 }
             }
-            // No checkpoint or checkpoint disabled — full scan.
-            break :blk if (options.encryption_key) |*key|
-                try recovery_mod.recoverWithKey(allocator, file, key)
-            else
-                try recovery_mod.recover(allocator, file);
+            break :blk try recovery_mod.recoverWithKey(allocator, file, scan_key);
         };
         // Annotate the replay span with the LSN range covered by this
         // recovery scan and mark it successful. `setIntAttribute` is
@@ -329,13 +299,11 @@ pub const WriteAheadLog = struct {
         }
         // A log cut at a record boundary looks complete. The sidecar of the
         // last clean shutdown is the only witness.
-        if (options.checkpoint) {
-            if (checkpoint_mod.readCheckpoint(dir, filename)) |ckpt| {
-                if (ckpt.last_lsn > info.last_lsn) wal_log.warn(
-                    "'{s}' ends at LSN {d}, but its last clean shutdown recorded LSN {d}: records are missing",
-                    .{ filename, info.last_lsn, ckpt.last_lsn },
-                );
-            }
+        if (checkpoint) |ckpt| {
+            if (ckpt.last_lsn > info.last_lsn and ckpt.valid_end > 0) wal_log.warn(
+                "'{s}' ends at LSN {d}, but its last clean shutdown recorded LSN {d}: records are missing",
+                .{ filename, info.last_lsn, ckpt.last_lsn },
+            );
         }
 
         // The scan stops at the first record it cannot accept, which is not
@@ -395,12 +363,18 @@ pub const WriteAheadLog = struct {
         // Position cursor at the write tail for streaming writes.
         try file_ops.seekTo(file, info.valid_end);
 
+        // A file without records does not say how far the log had counted.
+        const last_lsn = if (info.valid_end == 0 and checkpoint != null)
+            @max(info.last_lsn, checkpoint.?.last_lsn)
+        else
+            info.last_lsn;
+
         return WriteAheadLog{
             .allocator = allocator,
             .dir = dir,
             .filename = owned_filename,
             .file = file,
-            .current_lsn = info.last_lsn,
+            .current_lsn = last_lsn,
             .file_end = info.valid_end,
             .bytes_since_compact = info.valid_end,
             .last_record_start = info.last_record_start,

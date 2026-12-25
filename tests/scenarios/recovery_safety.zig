@@ -393,7 +393,7 @@ test "recovery safety: corrupt final record with nothing after it is a torn tail
     try expectPayloads(tmp.dir, .{}, &.{ "alpha", "beta" });
 }
 
-test "recovery safety: non-monotonic LSN at the end is a torn tail (SONNY-6620)" {
+test "recovery safety: non-monotonic LSN at the end fails closed (SONNY-8476)" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try writeWal(tmp.dir, null, &.{ "a", "b" });
@@ -405,7 +405,8 @@ test "recovery safety: non-monotonic LSN at the end is a torn tail (SONNY-6620)"
     defer std.testing.allocator.free(bytes);
     try writeAll(tmp.dir, bytes);
 
-    try expectPayloads(tmp.dir, .{}, &.{ "a", "b" });
+    try expectOpenFailsIntact(tmp.dir, .{}, error.WalCorrupted);
+    try expectPayloads(tmp.dir, .{ .salvage_corrupt_records = true }, &.{ "a", "b" });
 }
 
 test "recovery safety: append after torn-tail truncation lands at the record boundary (SONNY-6620)" {

@@ -12,7 +12,8 @@
 //!
 //! - the bad record is a well-formed record of the other key mode →
 //!   `error.WalEncryptionMismatch`;
-//! - valid records follow the bad one, so it is not a torn tail →
+//! - the record is valid but its LSN is not above the one before it, or valid
+//!   records follow the bad one, so it is not a torn tail →
 //!   `error.WalCorrupted`, or `.salvage` when salvage is enabled and a valid
 //!   prefix exists;
 //! - no record was readable, nothing valid follows, but a record of the
@@ -46,16 +47,16 @@ pub const RecoveryError = error{
     WalEncryptionMismatch,
     /// No record authenticates under the configured key (wrong key).
     WalAuthFailed,
-    /// A record before the end of the WAL is corrupt and valid records follow
-    /// it, so it is not a torn tail.
+    /// A record is corrupt and valid records follow it, or a valid record has
+    /// an LSN that is not above the one before it: not a torn tail.
     WalCorrupted,
 };
 
 pub const Verdict = enum {
     /// Nothing valid follows the bad record; truncate from it onward.
     torn_tail,
-    /// Valid records follow the bad record, and salvage was requested;
-    /// truncate from it onward, dropping them.
+    /// The record is valid or valid records follow it, and salvage was
+    /// requested; truncate from it onward, dropping them.
     salvage,
 };
 
@@ -262,8 +263,12 @@ pub fn classifyStop(
         .foreign => return error.WalEncryptionMismatch,
         // The scan rejected a record this decoder accepts. Only a
         // non-monotonic LSN (SEC-0022) explains that; anything else means
-        // the two disagree, so refuse to guess.
-        .valid => |lsn| if (!(info.record_count > 0 and lsn <= info.last_lsn)) return error.WalCorrupted,
+        // the two disagree, so refuse to guess. A torn write does not leave
+        // a valid record, so this is never a torn tail (SONNY-8476).
+        .valid => |lsn| {
+            const non_monotonic = info.record_count > 0 and lsn <= info.last_lsn;
+            return if (salvage and has_prefix and non_monotonic) .salvage else error.WalCorrupted;
+        },
         .partial, .bad, .auth_failed => {},
     }
 
