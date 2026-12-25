@@ -464,6 +464,34 @@ test "recovery safety: corruption before a gapped final record fails closed (SON
     try expectOpenFailsIntact(tmp.dir, .{}, error.WalCorrupted);
 }
 
+test "recovery safety: a record between a damaged and a torn one is found (SONNY-8476)" {
+    // The LSN of the torn header is as far away as that of the valid record.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeWalWithLsns(tmp.dir, &.{ 10, 20, 1_000_000, 5_000_000 }, &.{ "a", "b", "c", "torn" });
+    const full = try readAll(tmp.dir);
+    defer std.testing.allocator.free(full);
+    try writeAll(tmp.dir, full[0 .. full.len - 3]);
+    try flipByte(tmp.dir, plainSize("a") + record.HEADER_SIZE);
+
+    try expectOpenFailsIntact(tmp.dir, .{}, error.WalCorrupted);
+}
+
+test "recovery safety: a record between a damaged one and zeros is found (SONNY-8476)" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeWal(tmp.dir, null, &.{ "a", "b" });
+    const full = try readAll(tmp.dir);
+    defer std.testing.allocator.free(full);
+    const zeros: [4096]u8 = @splat(0);
+    const bytes = try std.mem.concat(std.testing.allocator, u8, &.{ full, &zeros });
+    defer std.testing.allocator.free(bytes);
+    try writeAll(tmp.dir, bytes);
+    try flipByte(tmp.dir, record.HEADER_SIZE);
+
+    try expectOpenFailsIntact(tmp.dir, .{}, error.WalCorrupted);
+}
+
 test "recovery safety: large random torn record is truncated (SONNY-6620)" {
     // The only record carries 4 MiB of random payload and is torn. The
     // successor search walks every offset of that payload; it must reject the

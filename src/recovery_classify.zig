@@ -15,7 +15,8 @@
 //! - the record is valid but its LSN is not above the one before it, or valid
 //!   records follow the bad one, so it is not a torn tail →
 //!   `error.WalCorrupted`, or `.salvage` when salvage is enabled and a valid
-//!   prefix exists;
+//!   prefix exists. The same applies if the bytes after it hold too many
+//!   possible records to check them all;
 //! - no record was readable, nothing valid follows, but a record of the
 //!   other key mode does → `error.WalEncryptionMismatch`;
 //! - no record was readable and the first one failed AEAD authentication →
@@ -36,6 +37,7 @@
 const std = @import("std");
 const record = @import("record.zig");
 const encryption = @import("encryption.zig");
+const TailCrc = @import("tail_crc.zig").TailCrc;
 const RecoveryInfo = @import("recovery.zig").RecoveryInfo;
 
 /// Errors `WriteAheadLog.init` returns instead of truncating data it cannot
@@ -63,6 +65,9 @@ pub const Verdict = enum {
 const PEEK = encryption.DETECT_PEEK_SIZE;
 const MIN_ENCRYPTED_RECORD = encryption.ENCRYPTION_OVERHEAD + record.MIN_RECORD_SIZE;
 const SCAN_WINDOW: usize = 1024 * 1024;
+/// Plaintext headers to check in a search. Random data has about one in 256
+/// offsets, so this covers a torn tail of 256 MiB.
+const MAX_CANDIDATES: usize = 1 << 20;
 
 comptime {
     std.debug.assert(PEEK == record.HEADER_SIZE);
@@ -88,6 +93,7 @@ const Scanner = struct {
     file_len: u64,
     key: ?*const [32]u8,
     buf: std.ArrayList(u8) = .empty,
+    max_candidates: usize = MAX_CANDIDATES,
 
     fn deinit(self: *Scanner) void {
         encryption.secureZero(self.buf.allocatedSlice());
@@ -177,28 +183,18 @@ const Scanner = struct {
         };
     }
 
-    /// Whether a plaintext record ending at `end` with LSN `lsn` is plausibly
-    /// followed by the rest of a log: end of file, a torn header, or a header
-    /// whose LSN lies in `(lsn, lsn + records that fit in the rest]`. Reads
-    /// one header, so random bytes are rejected without hashing a payload.
-    fn chainsAt(self: *Scanner, end: u64, lsn: u64) !bool {
-        const rest = self.file_len - end;
-        if (rest < PEEK) return true;
-        var next: [PEEK]u8 = undefined;
-        if (try self.file.readPositionalAll(io(), &next, end) != PEEK) return true;
-        const next_lsn = std.mem.readInt(u64, next[0..8], .little);
-        return next_lsn > lsn and next_lsn - lsn <= rest / record.MIN_RECORD_SIZE + 1;
-    }
-
     /// Search `(from, file_len)` for a record that is valid in `mode`.
-    /// Plaintext candidates must carry an LSN above `min_lsn`. One in
-    /// `(min_lsn, dense_max]` is CRC-checked directly; one above `dense_max`
-    /// (an LSN gap, or no prefix to anchor on) must first pass `chainsAt`,
-    /// which keeps a scan over random bytes from hashing a payload at every
-    /// offset whose header happens to fit.
+    /// Plaintext candidates must carry an LSN above `min_lsn`; whether they
+    /// follow the last record closely does not matter, since callers may
+    /// assign LSNs. After `MAX_CANDIDATES` of them the search gives up with
+    /// `error.WalCorrupted`: what was not searched must not be cut away.
     /// Encrypted candidates are authenticated when a key is configured, and
     /// accepted on magic plus an in-bounds length when it is not.
-    fn validRecordAfter(self: *Scanner, from: u64, mode: Mode, min_lsn: u64, dense_max: u64) !bool {
+    fn validRecordAfter(self: *Scanner, from: u64, mode: Mode, min_lsn: u64) !bool {
+        var tail: ?TailCrc = null;
+        defer if (tail) |*t| t.deinit(self.allocator);
+        var candidates: usize = 0;
+
         const window = try self.allocator.alloc(u8, SCAN_WINDOW);
         defer self.allocator.free(window);
 
@@ -222,8 +218,10 @@ const Scanner = struct {
                         const lsn = std.mem.readInt(u64, header[0..8], .little);
                         if (lsn <= min_lsn) continue;
                         const size = self.plaintextSize(p, header) orelse continue;
-                        if (lsn > dense_max and !try self.chainsAt(p + size, lsn)) continue;
-                        if (try self.plaintextLsn(p, size) != null) return true;
+                        if (candidates == self.max_candidates) return error.WalCorrupted;
+                        candidates += 1;
+                        if (tail == null) tail = try TailCrc.init(self.allocator, self.file, from, self.file_len);
+                        if (try tail.?.matches(p, size)) return true;
                     },
                 }
             }
@@ -275,14 +273,7 @@ pub fn classifyStop(
     const own: Mode = if (key != null) .encrypted else .plaintext;
     const other: Mode = if (key != null) .plaintext else .encrypted;
 
-    // `append` numbers records densely, so a successor's LSN usually lies in
-    // (last_lsn, last_lsn + records that fit in the rest]. Caller-assigned
-    // LSNs may jump; `validRecordAfter` still finds such a successor through
-    // its chain check. With no valid prefix there is no anchor for the window.
-    const rest_records = (file_len - bad_at) / record.MIN_RECORD_SIZE + 1;
-    const dense_max = if (has_prefix) info.last_lsn +| rest_records else info.last_lsn;
-
-    if (try scanner.validRecordAfter(bad_at, own, info.last_lsn, dense_max)) {
+    if (try scanner.validRecordAfter(bad_at, own, info.last_lsn)) {
         if (salvage and has_prefix) return .salvage;
         return error.WalCorrupted;
     }
@@ -292,7 +283,7 @@ pub fn classifyStop(
         // under this key. A wrong key and a WAL whose only complete record is
         // damaged look the same; keep the file.
         if (frame == .auth_failed) return error.WalAuthFailed;
-        if (try scanner.validRecordAfter(bad_at, other, 0, 0)) {
+        if (try scanner.validRecordAfter(bad_at, other, 0)) {
             return error.WalEncryptionMismatch;
         }
     }
@@ -356,4 +347,23 @@ test "classifyStop: encrypted torn tail after valid records" {
     try file.writeStreamingAll(tio, &[_]u8{ 0x40, 0, 0, 0, 'Z', 'I', 'G' });
 
     try testing.expectEqual(Verdict.torn_tail, try scanAndClassify(file, &TEST_KEY, false));
+}
+
+test "validRecordAfter: gives up with an error when there is too much to check" {
+    const tio = std.Io.Threaded.global_single_threaded.io();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(tio, "w", .{ .read = true });
+    defer file.close(tio);
+    // 100 headers of short records without their CRC.
+    var header: [PEEK]u8 = undefined;
+    std.mem.writeInt(u64, header[0..8], 7, .little);
+    std.mem.writeInt(u32, header[8..12], 5, .little);
+    for (0..100) |_| try file.writeStreamingAll(tio, &header);
+
+    var scanner = Scanner{ .allocator = testing.allocator, .file = file, .file_len = 100 * PEEK, .key = null };
+    defer scanner.deinit();
+    try testing.expect(!try scanner.validRecordAfter(0, .plaintext, 0));
+    scanner.max_candidates = 50;
+    try testing.expectError(error.WalCorrupted, scanner.validRecordAfter(0, .plaintext, 0));
 }
