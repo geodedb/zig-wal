@@ -893,9 +893,10 @@ pub const WriteAheadLog = struct {
     /// for a torn tail, truncates the damage.
     ///
     /// With `options.checkpoint`, a compaction that removes every record
-    /// rewrites the checkpoint sidecar with `current_lsn` so the sequence
-    /// survives a restart without `deinit` (SONNY-6424); otherwise the stale
-    /// sidecar is deleted.
+    /// writes the checkpoint sidecar with `current_lsn` before it replaces the
+    /// file, so the sequence survives a restart at any point (SONNY-6424);
+    /// otherwise the stale sidecar is deleted. Without `options.checkpoint` an
+    /// emptied log starts at LSN 1 when it is opened again.
     ///
     /// The directory is synced after the rename. If that fails, the new file
     /// is in place but the old one could come back after a power failure,
@@ -923,13 +924,14 @@ pub const WriteAheadLog = struct {
 
         // Run the atomic rewrite.  On error, attempt to reopen the original
         // file so the WAL remains usable.
-        const result = compaction.compact(
+        const result = compaction.compactAnchored(
             self.allocator,
             self.dir,
             self.filename,
             up_to_lsn,
             if (self.options.encryption_key) |*key| key else null,
             self.options.zero_copy_compaction,
+            if (self.options.checkpoint) self.current_lsn else null,
         ) catch |err| {
             self.reopenOrPoison();
             return err;
@@ -960,32 +962,10 @@ pub const WriteAheadLog = struct {
         };
 
         // The file layout changed, so the old checkpoint is stale (PERF-0013).
-        // A log that still holds records carries its LSN in them: drop the
-        // sidecar. An EMPTIED log carries no LSN at all, and the sidecar is the
-        // only place its sequence number survives a restart that skips
-        // `deinit` (a crash, or a process exiting without closing). Rewrite it
-        // with the empty-log anchor instead of deleting it, or the next `init`
-        // would number from 0 again (SONNY-6424). A crash between the
-        // compaction rename above and this write still loses the anchor;
-        // callers that keep their own frontier must re-anchor on open.
-        if (self.options.checkpoint) {
-            if (result.records_kept == 0) {
-                checkpoint_mod.writeCheckpoint(self.dir, self.filename, .{
-                    .last_lsn = self.current_lsn,
-                    .valid_end = 0,
-                    .record_count = 0, // never trusted, see deinit (QA-0069)
-                    .last_record_start = 0,
-                }) catch |err| {
-                    wal_log.warn(
-                        "compaction emptied '{s}' but rewriting its checkpoint sidecar failed: {s}; " ++
-                            "a restart without a clean shutdown will number this log from 0 instead of {d}",
-                        .{ self.filename, @errorName(err), self.current_lsn + 1 },
-                    );
-                    checkpoint_mod.deleteCheckpoint(self.dir, self.filename);
-                };
-            } else {
-                checkpoint_mod.deleteCheckpoint(self.dir, self.filename);
-            }
+        // A log that still holds records carries its LSN in them; for an
+        // emptied one compaction has written the checkpoint.
+        if (self.options.checkpoint and result.records_kept > 0) {
+            checkpoint_mod.deleteCheckpoint(self.dir, self.filename);
         }
         ok = true;
     }
@@ -1023,6 +1003,9 @@ pub const WriteAheadLog = struct {
     /// truncateAfter removes the tail (LSN >).
     ///
     /// If `after_lsn` is 0, truncates the entire file (all records removed).
+    /// If no record is left, the log continues after `after_lsn`, or after
+    /// `current_lsn` if that is lower (SONNY-8476). As with `compact`, only
+    /// `options.checkpoint` keeps that number across a restart.
     /// Thread-safe: acquires internal mutex.
     ///
     /// Fails closed (SONNY-6628): every record it keeps must be readable. If
@@ -1100,11 +1083,18 @@ pub const WriteAheadLog = struct {
             );
         }
 
+        const new_lsn = if (valid_end == 0) @min(self.current_lsn, after_lsn) else info.last_lsn;
+        // An empty file does not hold the LSN. Written first: until the file
+        // is cut, its records are above `new_lsn` and are read as before.
+        if (self.options.checkpoint and valid_end == 0) {
+            try checkpoint_mod.writeCheckpoint(self.dir, self.filename, .{ .last_lsn = new_lsn, .valid_end = 0, .record_count = 0 });
+        }
+
         // Truncate the file. From here on the state describes the shorter
         // file, whatever fails next.
         try self.file.setLength(io, valid_end);
         self.file_end = valid_end;
-        self.current_lsn = info.last_lsn;
+        self.current_lsn = new_lsn;
         self.last_record_start = info.last_record_start;
         self.bytes_since_compact = valid_end;
 
@@ -1120,7 +1110,7 @@ pub const WriteAheadLog = struct {
         try self.syncOrPoison();
 
         // Invalidate checkpoint.
-        if (self.options.checkpoint) {
+        if (self.options.checkpoint and valid_end > 0) {
             checkpoint_mod.deleteCheckpoint(self.dir, self.filename);
         }
         ok = true;

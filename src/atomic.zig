@@ -28,7 +28,9 @@ pub const TMP_NAME_BUF_SIZE = 256;
 /// concurrent `atomicWriteFile` calls for different filenames in the same
 /// directory will not collide on the same temp file.
 ///
-/// On any error the temporary file is closed and deleted before returning.
+/// On any error the temporary file is closed and deleted before returning. If
+/// only the last step fails, `filename` already has the new content, but the
+/// old one could come back after a power failure.
 ///
 /// Note: This function is NOT thread-safe. Callers must synchronize concurrent
 /// calls that target the same directory and same filename.
@@ -46,20 +48,14 @@ pub fn atomicWriteFile(dir: std.Io.Dir, filename: []const u8, data: []const u8) 
     // which is not available in Zig's std.fs API (SEC-0011).
     dir.deleteFile(io, tmp_name) catch {};
     var tmp_file = try dir.createFile(io, tmp_name, .{ .truncate = true, .permissions = file_ops.private_permissions });
-    errdefer {
-        tmp_file.close(io);
-        dir.deleteFile(io, tmp_name) catch {};
+    {
+        // Closed once on every path (SEC-0035).
+        defer tmp_file.close(io);
+        errdefer dir.deleteFile(io, tmp_name) catch {};
+        try tmp_file.writeStreamingAll(io, data);
+        try tmp_file.sync(io);
+        try dir.rename(tmp_name, dir, filename, io);
     }
-
-    try tmp_file.writeStreamingAll(io, data);
-    try tmp_file.sync(io);
-    // Rename before close: if rename() fails the fd is still open and the
-    // caller's errdefer can close it safely. Closing first would make the
-    // errdefer double-close a stale fd → Zig's std.posix.close treats EBADF
-    // as unreachable (UB in ReleaseFast/ReleaseSmall, panic otherwise).
-    // SEC-0035.
-    try dir.rename(tmp_name, dir, filename, io);
-    tmp_file.close(io);
     try syncDir(dir);
 }
 

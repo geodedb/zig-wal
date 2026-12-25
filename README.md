@@ -182,14 +182,22 @@ var wal = try WriteAheadLog.init(allocator, dir, "my.wal", .{
 });
 ```
 
-On clean `deinit()`, a 28-byte `.ckpt` sidecar file is written atomically.
+On clean `deinit()`, a 36-byte `.ckpt` sidecar file is written atomically.
 On the next `init()`:
 
 - If the checkpoint matches the file size exactly: **O(1) skip** (no scan).
 - If the file grew (records appended after checkpoint): **incremental scan** from the checkpoint position.
 - If the checkpoint is missing, corrupt, or stale: **full scan** fallback.
 
-The checkpoint is deleted automatically after compaction.
+Compaction and `truncateAfter()` delete the checkpoint if records remain. If
+none remain, they write one that holds the last LSN before they empty the file,
+and return an error with the file unchanged if that fails. It applies only while
+the file is empty or starts with a higher LSN (SONNY-8476).
+
+Without `checkpoint`, nothing records the last LSN of an emptied log: it starts
+again at LSN 1 when it is next opened. A caller that keeps LSNs elsewhere, such
+as in a snapshot, needs `checkpoint = true` or has to continue with
+`appendWithLsn()` above its own last LSN.
 
 ### Zero-Copy Compaction (PERF-0014)
 

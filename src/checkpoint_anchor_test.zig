@@ -8,6 +8,7 @@
 
 const std = @import("std");
 const wal_mod = @import("wal.zig");
+const compaction = @import("compaction.zig");
 
 const WriteAheadLog = wal_mod.WriteAheadLog;
 const Options = wal_mod.Options;
@@ -114,4 +115,78 @@ test "anchor: a torn first record does not take the sequence number with it" {
         try testing.expectEqual(@as(u64, 4), try wal.append("next"));
         try expectLsns(&wal, &.{4});
     }
+}
+
+test "anchor: truncateAfter keeps the sequence number of an emptied log" {
+    for (KEYS) |key| for ([_]bool{ false, true }) |restart| {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const options: Options = .{ .encryption_key = key, .checkpoint = true };
+        var wal = try open(tmp.dir, options);
+        defer wal.deinit();
+        for (0..100) |_| _ = try wal.append("old");
+        try wal.compact(100);
+
+        // Nothing to remove.
+        try wal.truncateAfter(100);
+        try testing.expectEqual(@as(u64, 100), wal.currentLsn());
+
+        // Remove all records there are.
+        for (0..5) |_| _ = try wal.append("later");
+        try wal.truncateAfter(100);
+        try testing.expectEqual(@as(u64, 100), wal.currentLsn());
+
+        if (restart) {
+            crash(&wal);
+            wal = try open(tmp.dir, options);
+        }
+        try testing.expectEqual(@as(u64, 101), try wal.append("next"));
+        try expectLsns(&wal, &.{101});
+
+        // Back to an earlier number.
+        try wal.truncateAfter(50);
+        if (restart) {
+            crash(&wal);
+            wal = try open(tmp.dir, options);
+        }
+        try testing.expectEqual(@as(u64, 51), try wal.append("next"));
+    };
+}
+
+test "anchor: a compaction that empties the log records the sequence number first" {
+    // Stopped after the rename, and with the rename undone by a power failure.
+    for ([_]bool{ false, true }) |undone| {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const options: Options = .{ .checkpoint = true };
+        {
+            var wal = try open(tmp.dir, options);
+            defer crash(&wal);
+            for (0..3) |_| _ = try wal.append("old");
+            const before = try tmp.dir.readFileAlloc(testIo(), NAME, testing.allocator, .unlimited);
+            defer testing.allocator.free(before);
+            const result = try compaction.compactAnchored(testing.allocator, tmp.dir, NAME, 3, null, false, 3);
+            try testing.expectEqual(@as(u64, 0), result.records_kept);
+            if (undone) try tmp.dir.writeFile(testIo(), .{ .sub_path = NAME, .data = before });
+        }
+        var wal = try open(tmp.dir, options);
+        defer wal.deinit();
+        try testing.expectEqual(@as(u64, 3), wal.currentLsn());
+        try expectLsns(&wal, if (undone) &.{ 1, 2, 3 } else &.{});
+    }
+}
+
+test "anchor: a log is not emptied if its sequence number cannot be recorded" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const options: Options = .{ .checkpoint = true };
+    var wal = try open(tmp.dir, options);
+    defer wal.deinit();
+    for (0..3) |_| _ = try wal.append("x");
+    // A directory in place of the checkpoint cannot be replaced by a file.
+    try tmp.dir.createDirPath(testIo(), NAME ++ ".ckpt/x");
+    try testing.expect(std.meta.isError(wal.compact(3)));
+    try testing.expect(std.meta.isError(wal.truncateAfter(0)));
+    try testing.expectEqual(@as(u64, 4), try wal.append("y"));
+    try expectLsns(&wal, &.{ 1, 2, 3, 4 });
 }

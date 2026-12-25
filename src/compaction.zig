@@ -28,6 +28,7 @@ const file_ops = @import("file_ops.zig");
 const record = @import("record.zig");
 const encryption = @import("encryption.zig");
 const atomic = @import("atomic.zig");
+const checkpoint = @import("checkpoint.zig");
 const recovery = @import("recovery.zig");
 const recovery_classify = @import("recovery_classify.zig");
 
@@ -188,6 +189,24 @@ pub fn compact(
     encryption_key: ?*const [32]u8,
     zero_copy: bool,
 ) !CompactResult {
+    return compactAnchored(allocator, dir, filename, up_to_lsn, encryption_key, zero_copy, null);
+}
+
+/// `compact` for a log with a checkpoint. If no record is kept, `anchor_lsn`
+/// is written to the checkpoint before the file is replaced: an empty file
+/// does not say how far the log had counted (SONNY-8476). While the old file
+/// is in place, the checkpoint does not apply to its records
+/// (`recovery.validateCheckpointBoundary`). If it cannot be written, the file
+/// is not replaced.
+pub fn compactAnchored(
+    allocator: std.mem.Allocator,
+    dir: std.Io.Dir,
+    filename: []const u8,
+    up_to_lsn: u64,
+    encryption_key: ?*const [32]u8,
+    zero_copy: bool,
+    anchor_lsn: ?u64,
+) !CompactResult {
     // Derive the temporary filename from the target filename.
     var tmp_name_buf: [atomic.TMP_NAME_BUF_SIZE]u8 = undefined;
     const tmp_name = std.fmt.bufPrint(&tmp_name_buf, "{s}.tmp", .{filename}) catch return error.FilenameTooLong;
@@ -225,6 +244,9 @@ pub fn compact(
         errdefer {
             tmp.close(std.Io.Threaded.global_single_threaded.io());
             dir.deleteFile(std.Io.Threaded.global_single_threaded.io(), tmp_name) catch {};
+        }
+        if (anchor_lsn) |lsn| {
+            try checkpoint.writeCheckpoint(dir, filename, .{ .last_lsn = lsn, .valid_end = 0, .record_count = 0 });
         }
         try finalizeTempFile(dir, tmp, tmp_name, filename);
 

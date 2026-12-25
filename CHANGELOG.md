@@ -10,10 +10,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - After a failed sync, or a failed write that cannot be undone, the log returns `WalPoisoned` until it is opened again (SONNY-8476).
+- A valid record whose LSN is not above the one before it is reported as `WalCorrupted` at the end of the log too, instead of being removed as a torn tail (SONNY-8476).
+- With `checkpoint`, `compact` and `truncateAfter` return an error and leave the file as it is when they would empty the log and cannot record its last LSN (SONNY-8476).
 
 ### Fixed
 
 - The write position and log state match the file after a failed write, sync, truncation or compaction; new and compacted logs sync their directory; a batch is complete when the thread pool accepts only part of it (SONNY-8476).
+- The checkpoint of an emptied log applies only if the file is empty or starts with a higher LSN; otherwise the file is scanned (SONNY-8476).
+- A log emptied by `truncateAfter` continues after the given LSN instead of at 1; with `checkpoint`, an emptied log keeps its last LSN across a restart at any point (SONNY-8476).
+- Atomic file writes close their temporary file once when the directory cannot be synced (SONNY-8476).
 
 ## [0.1.29] - 2026-12-21
 

@@ -250,6 +250,13 @@ test "error state: compaction syncs the directory after the rename" {
             defer wal.deinit();
             for ([_][]const u8{ "a", "b", "c" }) |p| _ = try wal.append(p);
             const result = try runWithFault(dir_open, .{ .compact = up_to }, &wal);
+            if (up_to == 3 and checkpoint) {
+                // The checkpoint of an emptied log comes first, so the file
+                // was not replaced and the log goes on.
+                try testing.expect(std.meta.isError(result));
+                _ = try wal.append("later");
+                continue;
+            }
             // Callers tell by this error that the file was replaced.
             try testing.expectError(error.WalPoisoned, result);
             // The old file could come back without what is appended now.
