@@ -6,7 +6,7 @@
 //!
 //! Failures come from the kernel, so production code has no test hook: a
 //! file size limit gives a real partial write, and a seccomp filter on a
-//! helper thread makes chosen system calls fail with EIO on that thread only.
+//! helper thread makes chosen system calls fail on that thread only.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -24,9 +24,9 @@ fn testIo() std.Io {
     return std.Io.Threaded.global_single_threaded.io();
 }
 
-/// A system call that fails with EIO. With `flag`, only calls whose third
-/// argument has that bit.
-const Fault = struct { nr: linux.SYS, flag: u32 = 0 };
+/// A system call that fails with `err`, or does nothing and returns 0 for
+/// `.SUCCESS`. With `flag`, only calls whose third argument has that bit.
+const Fault = struct { nr: linux.SYS, flag: u32 = 0, err: linux.E = .IO };
 
 /// Opening a directory for reading, as `atomic.syncDir` does.
 const dir_open: Fault = .{ .nr = .openat, .flag = @bitCast(linux.O{ .DIRECTORY = true }) };
@@ -35,13 +35,13 @@ const SockFilter = extern struct { code: u16, jt: u8, jf: u8, k: u32 };
 const SockFprog = extern struct { len: u16, filter: [*]const SockFilter };
 
 fn installFault(fault: Fault) !void {
-    const eio: u32 = 0x0005_0000 | @as(u32, @intFromEnum(linux.E.IO));
+    const action: u32 = 0x0005_0000 | @as(u32, @intFromEnum(fault.err));
     const allow: u32 = 0x7FFF_0000;
     const nr: u32 = @intCast(@intFromEnum(fault.nr));
     const any = [_]SockFilter{
         .{ .code = 0x20, .jt = 0, .jf = 0, .k = 0 }, // load the call number
         .{ .code = 0x15, .jt = 0, .jf = 1, .k = nr },
-        .{ .code = 0x06, .jt = 0, .jf = 0, .k = eio },
+        .{ .code = 0x06, .jt = 0, .jf = 0, .k = action },
         .{ .code = 0x06, .jt = 0, .jf = 0, .k = allow },
     };
     const flagged = [_]SockFilter{
@@ -49,7 +49,7 @@ fn installFault(fault: Fault) !void {
         .{ .code = 0x15, .jt = 0, .jf = 3, .k = nr },
         .{ .code = 0x20, .jt = 0, .jf = 0, .k = 16 + 2 * 8 }, // third argument
         .{ .code = 0x45, .jt = 0, .jf = 1, .k = fault.flag },
-        .{ .code = 0x06, .jt = 0, .jf = 0, .k = eio },
+        .{ .code = 0x06, .jt = 0, .jf = 0, .k = action },
         .{ .code = 0x06, .jt = 0, .jf = 0, .k = allow },
     };
     const prog: SockFprog = if (fault.flag == 0)
@@ -387,6 +387,25 @@ test "error state: a failed sync that cannot be undone closes the log" {
     const faults = [_]Fault{ .{ .nr = .fdatasync }, .{ .nr = .ftruncate } };
     try testing.expectError(error.InputOutput, try runWithFaults(&faults, .{ .append = "b" }, &wal));
     try testing.expectError(error.WalPoisoned, wal.append("c"));
+}
+
+test "error state: every error of a sync is returned" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    for ([_]linux.E{ .ROFS, .INVAL, .NOSPC }) |err| {
+        for ([_]Fault{ .{ .nr = .fdatasync, .err = err }, .{ .nr = .fsync, .err = err } }) |fault| {
+            var tmp = testing.tmpDir(.{});
+            defer tmp.cleanup();
+            {
+                var wal = try WriteAheadLog.init(testing.allocator, tmp.dir, NAME, .{ .manual_sync = true });
+                defer wal.deinit();
+                for ([_][]const u8{ "a", "b" }) |p| _ = try wal.append(p);
+                try wal.sync();
+                const op: Op = if (fault.nr == .fsync) .{ .compact = 1 } else .sync;
+                try testing.expect(std.meta.isError(try runWithFault(fault, op, &wal)));
+            }
+            try expectRecords(tmp.dir, .{}, &.{ "a", "b" });
+        }
+    }
 }
 
 test "error state: a temp file left by a stopped compaction is harmless" {

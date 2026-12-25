@@ -75,7 +75,7 @@ fn createTempFile(dir: std.Io.Dir, tmp_name: []const u8) !std.Io.File {
 /// leave the fd closed — the caller's errdefer can still safely close it
 /// (SEC-0035: avoids double-close → unreachable/UB on EBADF).
 fn finalizeTempFile(dir: std.Io.Dir, tmp: std.Io.File, tmp_name: []const u8, filename: []const u8) !void {
-    try tmp.sync(std.Io.Threaded.global_single_threaded.io());
+    try file_ops.syncAll(tmp);
     try dir.rename(tmp_name, dir, filename, std.Io.Threaded.global_single_threaded.io());
     tmp.close(std.Io.Threaded.global_single_threaded.io());
     // No directory fsync here (SEC-0020): an error after the rename must not

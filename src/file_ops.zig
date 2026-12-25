@@ -21,23 +21,35 @@ pub fn seekTo(file: std.Io.File, offset: u64) std.Io.File.SeekError!void {
     return io.vtable.fileSeekTo(io.userdata, file, offset);
 }
 
-/// Preserve the data-only POSIX flush; Windows uses FlushFileBuffers via Io.
+const SyncError = error{ InputOutput, NoSpaceLeft, DiskQuota, ReadOnlyFileSystem, Unexpected };
+
+/// Flush the data of `file`, and its length, to disk.
 pub fn syncData(file: std.Io.File) !void {
-    if (builtin.os.tag == .windows) {
-        try file.sync(std.Io.Threaded.global_single_threaded.io());
-    } else {
-        try std.posix.fdatasync(file.handle);
-    }
+    if (builtin.os.tag == .windows) return file.sync(std.Io.Threaded.global_single_threaded.io());
+    return syncWith(std.posix.system.fdatasync, file);
+}
+
+/// Flush the data and metadata of `file` to disk. `file` may be a directory.
+pub fn syncAll(file: std.Io.File) !void {
+    if (builtin.os.tag == .windows) return file.sync(std.Io.Threaded.global_single_threaded.io());
+    return syncWith(std.posix.system.fsync, file);
 }
 
 /// Sync the whole file system that holds `file` (Linux only).
 pub fn syncFileSystem(file: std.Io.File) !void {
-    while (true) switch (std.os.linux.errno(std.os.linux.syncfs(file.handle))) {
+    return syncWith(std.os.linux.syncfs, file);
+}
+
+/// The std functions take EROFS and EINVAL for impossible. A file system that
+/// went read-only after a disk error returns them (SONNY-8476).
+fn syncWith(comptime call: anytype, file: std.Io.File) SyncError!void {
+    while (true) switch (std.posix.errno(call(file.handle))) {
         .SUCCESS => return,
         .INTR => {},
         .IO => return error.InputOutput,
         .NOSPC => return error.NoSpaceLeft,
         .DQUOT => return error.DiskQuota,
+        .ROFS => return error.ReadOnlyFileSystem,
         else => return error.Unexpected,
     };
 }

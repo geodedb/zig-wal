@@ -53,7 +53,7 @@ pub fn atomicWriteFile(dir: std.Io.Dir, filename: []const u8, data: []const u8) 
     {
         errdefer dir.deleteFile(io, tmp_name) catch {};
         try tmp_file.writeStreamingAll(io, data);
-        try tmp_file.sync(io);
+        try file_ops.syncAll(tmp_file);
         try dir.rename(tmp_name, dir, filename, io);
     }
     try syncDir(dir, tmp_file);
@@ -76,7 +76,7 @@ pub fn syncDir(dir: std.Io.Dir, file: std.Io.File) !void {
     };
     defer real_dir.close(io);
     const dir_file = std.Io.File{ .handle = real_dir.handle, .flags = .{ .nonblocking = false } };
-    try dir_file.sync(io);
+    try file_ops.syncAll(dir_file);
 }
 
 // ============================================================================
