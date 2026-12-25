@@ -84,6 +84,11 @@ pub fn main() !void {
 }
 ```
 
+`next()` returns `null` only at the end of the log as it was when `iterator()`
+was called, and an error for damage, also in records it skips (SONNY-8476).
+Handle the error: `iter.next() catch null` would treat a damaged log as a
+shorter one.
+
 A complete, compile-checked version of this program lives in
 [`examples/basic.zig`](examples/basic.zig) (built in CI via `zig build example`).
 
@@ -141,8 +146,13 @@ Recovery runs **automatically** during `init()` — no user action is needed.
   before the corrupt one and never applies to the other two errors. The set
   is exported as `wal.RecoveryError`.
 
-After `init()` returns, the WAL is guaranteed to contain only fully-written,
-integrity-verified records.
+After `init()` returns, the WAL contains only fully-written, integrity-verified
+records, and the file and its directory entry are synced. With a checkpoint
+(below), the records before the last one are not read again; the iterator,
+`compact()` and `truncateAfter()` check the records they read.
+
+A log has no lock against other processes: open a WAL file from one
+`WriteAheadLog` at a time (SONNY-8476).
 
 `compact()` and `truncateAfter()` re-validate the records they keep, since the
 file can be damaged after `init()`. If a record they would keep cannot be read,
@@ -227,6 +237,13 @@ There is no built-in multi-key support.
 The encryption key is zeroized in memory on `deinit()`. Callers should also
 zeroize their own copy of the key after passing it to `init()` (see
 `encryption.secureZero`).
+
+Encryption protects the content of each record, not the log as a whole
+(SONNY-8476). Someone who can write to the file cannot read or change a record,
+but the log does not detect that records were removed (the reader allows gaps in
+the LSNs), that the end was cut off, or that a record was replaced by an older
+one written with the same key and a matching LSN. If that matters, protect the
+file with access control and compare `currentLsn()` with a value kept elsewhere.
 
 AES-256-GCM's security degrades after ~2^32 encryptions under the same key.
 Rotate keys before reaching this limit in high-throughput systems.

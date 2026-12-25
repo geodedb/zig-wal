@@ -271,8 +271,8 @@ pub const WriteAheadLog = struct {
         };
 
         /// Return the next valid entry, or null at end-of-log.
-        /// Returns error on I/O failure. Stops (returns null) at first
-        /// CRC mismatch or incomplete record (torn write boundary).
+        /// Returns an error on I/O failure and for a damaged or incomplete
+        /// record, also among the skipped ones (SONNY-8476).
         pub fn next(self: *Iterator) !?Entry;
 
         /// Close the read-only file handle.
