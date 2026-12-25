@@ -153,6 +153,34 @@ test "error state: appends after a partial write stay readable" {
     };
 }
 
+test "error state: a log compacts and reopens after a partial write" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const ops = [_]Op{ .{ .append = &big }, .{ .batch = &.{ "x", &big } } };
+    for (ops) |op| for ([_]?[32]u8{ null, KEY }) |key| {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const options: Options = .{ .encryption_key = key };
+        {
+            var wal = try WriteAheadLog.init(testing.allocator, tmp.dir, NAME, options);
+            defer wal.deinit();
+            _ = try wal.append("first");
+            {
+                const limit = try SizeLimit.set(300);
+                defer limit.restore();
+                try testing.expectError(error.FileTooBig, op.run(&wal));
+            }
+            const end = wal.file_end;
+            try testing.expectEqual(end, try wal.file.length(testIo()));
+            _ = try wal.append("second");
+            // No bytes between the records.
+            try testing.expectEqual(wal.file_end, try wal.file.length(testIo()));
+            try wal.compact(1);
+            _ = try wal.append("third");
+        }
+        try expectRecords(tmp.dir, options, &.{ "second", "third" });
+    };
+}
+
 test "error state: a partial write that cannot be undone closes the log" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     for ([_]linux.SYS{ .ftruncate, .lseek }) |nr| {
