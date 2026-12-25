@@ -29,3 +29,15 @@ pub fn syncData(file: std.Io.File) !void {
         try std.posix.fdatasync(file.handle);
     }
 }
+
+/// Sync the whole file system that holds `file` (Linux only).
+pub fn syncFileSystem(file: std.Io.File) !void {
+    while (true) switch (std.os.linux.errno(std.os.linux.syncfs(file.handle))) {
+        .SUCCESS => return,
+        .INTR => {},
+        .IO => return error.InputOutput,
+        .NOSPC => return error.NoSpaceLeft,
+        .DQUOT => return error.DiskQuota,
+        else => return error.Unexpected,
+    };
+}

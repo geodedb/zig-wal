@@ -193,6 +193,8 @@ pub const WriteAheadLog = struct {
     /// so the O(1) startup path can re-validate the boundary (SEC-0044/0046).
     /// 0 when the WAL is empty.
     last_record_start: u64,
+    /// State of the log at the last successful sync.
+    synced: SyncedState,
     options: Options,
     appends_since_sync: u32,
     /// When `true` the WAL file handle is closed and all operations
@@ -206,6 +208,8 @@ pub const WriteAheadLog = struct {
     /// Writers (append, appendBatch, sync, compact) acquire exclusive access.
     /// Readers (currentLsn, bytesSinceCompact, iterator) acquire shared access.
     mu: std.Io.RwLock = .init,
+
+    const SyncedState = struct { end: u64, lsn: u64, last_record_start: u64 };
 
     // -------------------------------------------------------------------------
     // Lifecycle
@@ -241,13 +245,7 @@ pub const WriteAheadLog = struct {
         // New POSIX files get owner-only mode 0o600 (SEC-0015).
         const io = std.Io.Threaded.global_single_threaded.io();
         const file = dir.openFile(io, filename, .{ .mode = .read_write }) catch |err| switch (err) {
-            error.FileNotFound => created: {
-                const new_file = try dir.createFile(io, filename, .{ .read = true, .permissions = file_ops.private_permissions });
-                errdefer new_file.close(io);
-                // Record syncs do not cover the entry of the file itself.
-                try atomic.syncDir(dir);
-                break :created new_file;
-            },
+            error.FileNotFound => try dir.createFile(io, filename, .{ .read = true, .permissions = file_ops.private_permissions }),
             else => return err,
         };
         errdefer file.close(std.Io.Threaded.global_single_threaded.io());
@@ -358,7 +356,12 @@ pub const WriteAheadLog = struct {
         if (file_ops.has_posix_permissions) file.setPermissions(io, file_ops.private_permissions) catch {};
 
         // Truncate any bytes beyond the last valid record (torn writes, etc.).
-        try file.setLength(recovery_io, info.valid_end);
+        if (file_len > info.valid_end) try file.setLength(recovery_io, info.valid_end);
+
+        // The process that wrote the records may have stopped before it synced
+        // them or the entry of a new file. What `init` reports is on disk.
+        try file_ops.syncData(file);
+        try atomic.syncDir(dir, file);
 
         // Position cursor at the write tail for streaming writes.
         try file_ops.seekTo(file, info.valid_end);
@@ -369,6 +372,11 @@ pub const WriteAheadLog = struct {
         else
             info.last_lsn;
 
+        const synced: SyncedState = .{
+            .end = info.valid_end,
+            .lsn = last_lsn,
+            .last_record_start = info.last_record_start,
+        };
         return WriteAheadLog{
             .allocator = allocator,
             .dir = dir,
@@ -378,6 +386,7 @@ pub const WriteAheadLog = struct {
             .file_end = info.valid_end,
             .bytes_since_compact = info.valid_end,
             .last_record_start = info.last_record_start,
+            .synced = synced,
             .options = options,
             .appends_since_sync = 0,
             .poisoned = false,
@@ -386,7 +395,18 @@ pub const WriteAheadLog = struct {
 
     /// Close the underlying file handle, free the owned filename, and
     /// zeroize any key material (SEC-0002).
+    ///
+    /// With `options.checkpoint`, syncs records that are not synced yet and
+    /// writes the checkpoint. If the sync fails, no checkpoint is written;
+    /// call `sync` first to learn of the error.
     pub fn deinit(self: *WriteAheadLog) void {
+        // A checkpoint must not name records that are not on disk.
+        if (self.options.checkpoint and !self.poisoned and self.synced.end != self.file_end) {
+            self.syncOrPoison() catch |err| wal_log.warn(
+                "closing '{s}': sync failed: {s}; no checkpoint written",
+                .{ self.filename, @errorName(err) },
+            );
+        }
         // Write checkpoint sidecar on clean shutdown (PERF-0013).
         // Best-effort — errors are silently ignored since we're tearing down.
         if (self.options.checkpoint and !self.poisoned) {
@@ -433,12 +453,35 @@ pub const WriteAheadLog = struct {
         file_ops.seekTo(self.file, pre_write_pos) catch return self.poison();
     }
 
+    /// Sync the log. After an error the page cache can hold records that the
+    /// disk does not have, and no later sync reports that. Remove them, so
+    /// that reopening the log does not find them, and refuse further use.
     fn syncOrPoison(self: *WriteAheadLog) !void {
         file_ops.syncData(self.file) catch |err| {
+            self.dropUnsynced();
             self.poison();
             return err;
         };
+        self.markSynced();
         self.appends_since_sync = 0;
+    }
+
+    fn markSynced(self: *WriteAheadLog) void {
+        self.synced = .{ .end = self.file_end, .lsn = self.current_lsn, .last_record_start = self.last_record_start };
+    }
+
+    fn dropUnsynced(self: *WriteAheadLog) void {
+        if (self.synced.end >= self.file_end) return;
+        self.file.setLength(std.Io.Threaded.global_single_threaded.io(), self.synced.end) catch |err| {
+            wal_log.warn(
+                "sync of '{s}' failed and the records after LSN {d} cannot be removed: {s}; they may be missing after a restart of the machine",
+                .{ self.filename, self.synced.lsn, @errorName(err) },
+            );
+            return;
+        };
+        self.file_end = self.synced.end;
+        self.current_lsn = self.synced.lsn;
+        self.last_record_start = self.synced.last_record_start;
     }
 
     // -------------------------------------------------------------------------
@@ -489,9 +532,10 @@ pub const WriteAheadLog = struct {
     ///
     /// A failed write is undone and leaves the log usable. When it cannot be
     /// undone, or the `fsync` fails, the log refuses all further operations
-    /// with `error.WalPoisoned` until it is opened again; the record, or part
-    /// of a batch, may or may not be found then. This holds for every append
-    /// function.
+    /// with `error.WalPoisoned` until it is opened again. After a failed
+    /// `fsync` the records since the last successful one are removed; if that
+    /// is not possible, they, or part of a batch, may or may not be found
+    /// then. This holds for every append function.
     /// Thread-safe: acquires internal mutex.
     pub fn append(self: *WriteAheadLog, payload: []const u8) !u64 {
         const span = observability.startWalSpan("append");
@@ -860,9 +904,10 @@ pub const WriteAheadLog = struct {
     /// Uses POSIX `fdatasync`, or the Windows durable file flush.
     /// Use this when `options.manual_sync` is `true`.
     ///
-    /// After an error the records since the last successful sync may be lost;
-    /// the log refuses all further operations with `error.WalPoisoned` until
-    /// it is opened again.
+    /// After an error the records since the last successful sync are removed
+    /// if possible, `currentLsn` returns the LSN of that sync, and the log
+    /// refuses all further operations with `error.WalPoisoned` until it is
+    /// opened again.
     /// Thread-safe: acquires internal mutex.
     pub fn sync(self: *WriteAheadLog) !void {
         // Maps to the otel "wal.commit" span — the durable-write boundary.
@@ -943,6 +988,8 @@ pub const WriteAheadLog = struct {
         // the same delta (old_file_end - new_size). When nothing is kept the WAL
         // is empty and there is no record anchor (SEC-0044/0046).
         const removed = self.file_end - result.new_size;
+        // Without anything to remove the file is not rewritten, nor synced.
+        const rewritten = removed > 0;
         if (result.records_kept == 0) {
             self.last_record_start = 0;
         } else {
@@ -955,7 +1002,8 @@ pub const WriteAheadLog = struct {
         if (self.poisoned) return error.WalPoisoned;
         self.bytes_since_compact = 0;
         self.appends_since_sync = 0; // finalizeTempFile already fsynced (QA-0036)
-        atomic.syncDir(self.dir) catch |err| {
+        if (rewritten) self.markSynced();
+        atomic.syncDir(self.dir, self.file) catch |err| {
             wal_log.warn("compaction replaced '{s}', but syncing its directory failed: {s}", .{ self.filename, @errorName(err) });
             self.poison();
             return error.WalPoisoned;
@@ -1097,6 +1145,7 @@ pub const WriteAheadLog = struct {
         self.current_lsn = new_lsn;
         self.last_record_start = info.last_record_start;
         self.bytes_since_compact = valid_end;
+        if (valid_end < self.synced.end) self.markSynced();
 
         // With the cursor unknown the next append could land off the record
         // boundary, so poison on failure.

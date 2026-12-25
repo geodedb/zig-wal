@@ -66,6 +66,7 @@ const Op = union(enum) {
     sync,
     truncate_after: u64,
     compact: u64,
+    deinit,
 
     fn run(op: Op, wal: *WriteAheadLog) anyerror!void {
         switch (op) {
@@ -74,22 +75,29 @@ const Op = union(enum) {
             .sync => try wal.sync(),
             .truncate_after => |lsn| try wal.truncateAfter(lsn),
             .compact => |lsn| try wal.compact(lsn),
+            .deinit => wal.deinit(),
         }
     }
 };
 
 /// Run `op` while `fault` is in force and return its result.
 fn runWithFault(fault: Fault, op: Op, wal: *WriteAheadLog) !anyerror!void {
+    return runWithFaults(&.{fault}, op, wal);
+}
+
+fn runWithFaults(faults: []const Fault, op: Op, wal: *WriteAheadLog) !anyerror!void {
     const Worker = struct {
-        fn run(f: Fault, o: Op, w: *WriteAheadLog, setup: *anyerror!void, result: *anyerror!void) void {
-            setup.* = installFault(f);
-            setup.* catch return;
+        fn run(list: []const Fault, o: Op, w: *WriteAheadLog, setup: *anyerror!void, result: *anyerror!void) void {
+            for (list) |f| {
+                setup.* = installFault(f);
+                setup.* catch return;
+            }
             result.* = o.run(w);
         }
     };
     var setup: anyerror!void = {};
     var result: anyerror!void = {};
-    const t = try std.Thread.spawn(.{}, Worker.run, .{ fault, op, wal, &setup, &result });
+    const t = try std.Thread.spawn(.{}, Worker.run, .{ faults, op, wal, &setup, &result });
     t.join();
     try setup;
     return result;
@@ -267,27 +275,117 @@ test "error state: compaction syncs the directory after the rename" {
     };
 }
 
-test "error state: creating a log syncs the directory" {
-    if (builtin.os.tag != .linux) return error.SkipZigTest;
+/// Open the log while `fault` is in force and close it again.
+fn openWithFault(fault: Fault, dir: std.Io.Dir, options: Options) !anyerror!void {
     const Worker = struct {
-        fn run(dir: std.Io.Dir, setup: *anyerror!void, result: *anyerror!void) void {
-            setup.* = installFault(dir_open);
+        fn run(f: Fault, d: std.Io.Dir, o: Options, setup: *anyerror!void, result: *anyerror!void) void {
+            setup.* = installFault(f);
             setup.* catch return;
-            var wal = WriteAheadLog.init(testing.allocator, dir, NAME, .{}) catch |err| {
+            var wal = WriteAheadLog.init(testing.allocator, d, NAME, o) catch |err| {
                 result.* = err;
                 return;
             };
             wal.deinit();
         }
     };
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
     var setup: anyerror!void = {};
     var result: anyerror!void = {};
-    const t = try std.Thread.spawn(.{}, Worker.run, .{ tmp.dir, &setup, &result });
+    const t = try std.Thread.spawn(.{}, Worker.run, .{ fault, dir, options, &setup, &result });
     t.join();
     try setup;
-    try testing.expect(std.meta.isError(result));
+    return result;
+}
+
+test "error state: creating a log syncs the directory" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try testing.expect(std.meta.isError(try openWithFault(dir_open, tmp.dir, .{})));
+}
+
+test "error state: opening a log syncs what it found" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |checkpoint| {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const options: Options = .{ .checkpoint = checkpoint, .manual_sync = true };
+        {
+            var wal = try WriteAheadLog.init(testing.allocator, tmp.dir, NAME, options);
+            defer wal.deinit();
+            for ([_][]const u8{ "a", "b" }) |p| _ = try wal.append(p);
+        }
+        // The records may exist only in memory, and so may the entry of the
+        // file, if the process that wrote them stopped.
+        try testing.expectError(error.InputOutput, try openWithFault(.{ .nr = .fdatasync }, tmp.dir, options));
+        try testing.expect(std.meta.isError(try openWithFault(dir_open, tmp.dir, options)));
+        try expectRecords(tmp.dir, options, &.{ "a", "b" });
+    }
+}
+
+test "error state: a log in a directory without read permission opens" {
+    if (builtin.os.tag != .linux or linux.geteuid() == 0) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(testIo(), "sub");
+    var sub = try tmp.dir.openDir(testIo(), "sub", .{});
+    defer sub.close(testIo());
+    try tmp.dir.setFilePermissions(testIo(), "sub", .fromMode(0o300), .{});
+    defer tmp.dir.setFilePermissions(testIo(), "sub", .fromMode(0o700), .{}) catch {};
+    const options: Options = .{ .checkpoint = true };
+    {
+        var wal = try WriteAheadLog.init(testing.allocator, sub, NAME, options);
+        defer wal.deinit();
+        for ([_][]const u8{ "a", "b" }) |p| _ = try wal.append(p);
+        try wal.compact(1);
+    }
+    try expectRecords(sub, options, &.{"b"});
+}
+
+test "error state: closing syncs the log before it writes the checkpoint" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |fails| {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const options: Options = .{ .checkpoint = true, .manual_sync = true };
+        var wal = try WriteAheadLog.init(testing.allocator, tmp.dir, NAME, options);
+        _ = try wal.append("a");
+        if (fails) try (try runWithFault(.{ .nr = .fdatasync }, .deinit, &wal)) else wal.deinit();
+        const found = if (tmp.dir.access(testIo(), NAME ++ ".ckpt", .{})) |_| true else |_| false;
+        try testing.expectEqual(!fails, found);
+    }
+}
+
+test "error state: a failed sync removes what it did not write" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const ops = [_]Op{ .sync, .{ .append = "c" }, .{ .batch = &.{ "c", "d" } } };
+    for (ops) |op| for ([_]?[32]u8{ null, KEY }) |key| {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const options: Options = .{ .encryption_key = key, .checkpoint = true, .sync_every_n = 2 };
+        {
+            var wal = try WriteAheadLog.init(testing.allocator, tmp.dir, NAME, options);
+            defer wal.deinit();
+            _ = try wal.append("a");
+            try wal.sync();
+            _ = try wal.append("b");
+            try testing.expectError(error.InputOutput, try runWithFault(.{ .nr = .fdatasync }, op, &wal));
+            try testing.expectEqual(@as(u64, 1), wal.currentLsn());
+        }
+        // The page cache still held them, the disk need not.
+        try expectRecords(tmp.dir, options, &.{"a"});
+    };
+}
+
+test "error state: a failed sync that cannot be undone closes the log" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var wal = try WriteAheadLog.init(testing.allocator, tmp.dir, NAME, .{ .checkpoint = true });
+    defer wal.deinit();
+    _ = try wal.append("a");
+    const faults = [_]Fault{ .{ .nr = .fdatasync }, .{ .nr = .ftruncate } };
+    try testing.expectError(error.InputOutput, try runWithFaults(&faults, .{ .append = "b" }, &wal));
+    try testing.expectError(error.WalPoisoned, wal.append("c"));
 }
 
 test "error state: a temp file left by a stopped compaction is harmless" {

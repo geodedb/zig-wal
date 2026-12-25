@@ -48,15 +48,15 @@ pub fn atomicWriteFile(dir: std.Io.Dir, filename: []const u8, data: []const u8) 
     // which is not available in Zig's std.fs API (SEC-0011).
     dir.deleteFile(io, tmp_name) catch {};
     var tmp_file = try dir.createFile(io, tmp_name, .{ .truncate = true, .permissions = file_ops.private_permissions });
+    // Closed once on every path (SEC-0035).
+    defer tmp_file.close(io);
     {
-        // Closed once on every path (SEC-0035).
-        defer tmp_file.close(io);
         errdefer dir.deleteFile(io, tmp_name) catch {};
         try tmp_file.writeStreamingAll(io, data);
         try tmp_file.sync(io);
         try dir.rename(tmp_name, dir, filename, io);
     }
-    try syncDir(dir);
+    try syncDir(dir, tmp_file);
 }
 
 /// fsync `dir` so a rename into it is durable, not only the renamed file's
@@ -64,10 +64,16 @@ pub fn atomicWriteFile(dir: std.Io.Dir, filename: []const u8, data: []const u8) 
 /// (the std.Io.Dir default), on which fsync fails with EBADF, so open "."
 /// beneath it with `.iterate = true` to get a real O_RDONLY|O_DIRECTORY fd.
 /// Windows has no directory fsync; NTFS journals the rename.
-pub fn syncDir(dir: std.Io.Dir) !void {
+///
+/// A directory that may be written but not read cannot be opened for that. On
+/// Linux the file system of `file`, an open file in `dir`, is synced instead.
+pub fn syncDir(dir: std.Io.Dir, file: std.Io.File) !void {
     if (builtin.os.tag == .windows) return;
     const io = std.Io.Threaded.global_single_threaded.io();
-    var real_dir = try dir.openDir(io, ".", .{ .iterate = true });
+    var real_dir = dir.openDir(io, ".", .{ .iterate = true }) catch |err| {
+        if (err == error.AccessDenied and builtin.os.tag == .linux) return file_ops.syncFileSystem(file);
+        return err;
+    };
     defer real_dir.close(io);
     const dir_file = std.Io.File{ .handle = real_dir.handle, .flags = .{ .nonblocking = false } };
     try dir_file.sync(io);
@@ -98,8 +104,10 @@ test "syncDir: fsyncs a directory opened with the default (O_PATH) handle (SEC-0
     try tmp_dir.dir.createDirPath(io, "sub");
     var sub = try tmp_dir.dir.openDir(io, "sub", .{});
     defer sub.close(io);
-    try syncDir(sub);
     try atomicWriteFile(sub, "f.dat", "x");
+    const file = try sub.openFile(io, "f.dat", .{});
+    defer file.close(io);
+    try syncDir(sub, file);
 }
 
 test "atomicWriteFile: overwrites existing file" {
