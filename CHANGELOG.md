@@ -27,6 +27,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Reading encrypted records of growing size handles a failed allocation (SONNY-8476).
 - Compaction checks that it copied every byte before it replaces the file, and one without effect no longer counts as a sync for `sync_every_n` (SONNY-8476).
 - Appending after LSN 2^64-1 returns `InvalidLsn` (SONNY-8476).
+- Tasks of the thread pool may append batches to the log that uses the same pool, and batches work after the pool is shut down (SONNY-8476).
 
 ## [0.1.29] - 2026-12-21
 

@@ -502,3 +502,63 @@ test "error state: a batch is complete when the pool accepts only part of it" {
     }
     try expectRecords(tmp.dir, .{}, &payloads);
 }
+
+const PoolBatch = struct {
+    wal: *WriteAheadLog,
+    result: anyerror!void = {},
+    done: std.atomic.Value(bool) = .init(false),
+
+    fn task(ctx: *anyopaque, _: *tp.TaskContext) void {
+        const self: *PoolBatch = @ptrCast(@alignCast(ctx));
+        const payloads: [64][]const u8 = @splat("record");
+        if (self.wal.appendBatch(&payloads)) |_| {} else |err| self.result = err;
+        self.done.store(true, .release);
+    }
+};
+
+test "error state: tasks of the pool append batches" {
+    for ([_]?[32]u8{ null, KEY }) |key| {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var pool = try tp.ThreadPool.init(testing.allocator, .{ .max_threads = 2 });
+        defer pool.deinit();
+        var wal = try WriteAheadLog.init(testing.allocator, tmp.dir, NAME, .{ .thread_pool = &pool, .encryption_key = key });
+        defer wal.deinit();
+        // Every thread of the pool is busy with a batch of its own.
+        var batches: [8]PoolBatch = @splat(.{ .wal = &wal });
+        for (&batches) |*b| _ = try pool.submit(PoolBatch.task, b, .{});
+        for (&batches) |*b| {
+            var waited: usize = 0;
+            while (!b.done.load(.acquire)) : (waited += 1) {
+                // The threads cannot be stopped, so no error can be returned.
+                if (waited > 6000) @panic("the batches wait for each other");
+                testIo().sleep(.fromMilliseconds(10), .awake) catch {};
+            }
+            try b.result;
+        }
+        try testing.expectEqual(@as(u64, 8 * 64), wal.currentLsn());
+        var it = try wal.iterator(0);
+        defer it.deinit();
+        var n: usize = 0;
+        while (try it.next()) |e| : (n += 1) {
+            var entry = e;
+            defer entry.deinit();
+            try testing.expectEqualSlices(u8, "record", entry.payload);
+        }
+        try testing.expectEqual(@as(usize, 8 * 64), n);
+    }
+}
+
+test "error state: a batch is written when the pool is shut down" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    {
+        var pool = try tp.ThreadPool.init(testing.allocator, .{ .max_threads = 1 });
+        defer pool.deinit();
+        var wal = try WriteAheadLog.init(testing.allocator, tmp.dir, NAME, .{ .thread_pool = &pool });
+        defer wal.deinit();
+        try pool.shutdown(.drain, null);
+        _ = try wal.appendBatch(&.{ "a", "b", "c" });
+    }
+    try expectRecords(tmp.dir, .{}, &.{ "a", "b", "c" });
+}

@@ -14,6 +14,7 @@ const tp = @import("thread_pool");
 const record = @import("record.zig");
 const recovery_mod = @import("recovery.zig");
 const recovery_classify = @import("recovery_classify.zig");
+const batch_serialize = @import("batch_serialize.zig");
 const compaction = @import("compaction.zig");
 const encryption = @import("encryption.zig");
 const checkpoint_mod = @import("checkpoint.zig");
@@ -103,68 +104,6 @@ pub const Options = struct {
 // ============================================================================
 // Parallel batch serialization (PAR-0002)
 // ============================================================================
-
-/// Shared context for parallel batch serialization. Immutable after setup.
-const ParallelSerializeCtx = struct {
-    buf: [*]u8,
-    offsets: [*]const usize,
-    lsns: [*]const u64,
-    payloads: [*]const [*]const u8,
-    payload_lens: [*]const usize,
-    encrypted: bool,
-    enc_key: ?*const [32]u8,
-    /// Per-record plaintext scratch buffer (encrypted mode only).
-    pt_buf: ?[*]u8,
-    pt_offsets: ?[*]const usize,
-};
-
-/// A range [start, end) of records to serialize, plus a pointer to shared ctx.
-const SerializeRange = struct {
-    ctx: *const ParallelSerializeCtx,
-    start: u32,
-    end: u32,
-};
-
-/// Serialize a single record at index `i` into the output buffer.
-fn serializeOneRecord(ctx: *const ParallelSerializeCtx, i: usize) void {
-    const payload_ptr = ctx.payloads[i];
-    const payload_len = ctx.payload_lens[i];
-    const payload = payload_ptr[0..payload_len];
-    const lsn = ctx.lsns[i];
-    const rec_size = record.HEADER_SIZE + payload_len + record.CRC_SIZE;
-    const out_offset = ctx.offsets[i];
-
-    if (ctx.encrypted) {
-        const enc_size = encryption.ENCRYPTION_OVERHEAD + rec_size;
-        const pt_offset = ctx.pt_offsets.?[i];
-        const pt_region = ctx.pt_buf.?[pt_offset..][0..rec_size];
-        record.serializeInto(pt_region, lsn, payload);
-        encryption.encryptInto(ctx.buf[out_offset..][0..enc_size], ctx.enc_key.?, pt_region);
-    } else {
-        record.serializeInto(ctx.buf[out_offset..][0..rec_size], lsn, payload);
-    }
-}
-
-/// Maximum number of chunks for parallel serialization (matches thread-pool worker bitmap width).
-const MAX_SERIALIZE_CHUNKS = 64;
-
-/// Chunk context for a parallel serialization task.
-const SerializeChunk = struct {
-    ctx: *const ParallelSerializeCtx,
-    start: u32,
-    end: u32,
-    /// Set by the task; read after the wait group is done.
-    done: bool = false,
-
-    fn run(ctx_ptr: *anyopaque, _: *tp.TaskContext) void {
-        const self: *SerializeChunk = @ptrCast(@alignCast(ctx_ptr));
-        var i = self.start;
-        while (i < self.end) : (i += 1) {
-            serializeOneRecord(self.ctx, i);
-        }
-        self.done = true;
-    }
-};
 
 // ============================================================================
 // WriteAheadLog
@@ -736,134 +675,31 @@ pub const WriteAheadLog = struct {
         const buf = try self.allocator.alloc(u8, total_size);
         defer {
             // Zeroize the buffer when encryption is active to prevent plaintext
-            // residue in freed heap memory (SEC-0019). The scratch region at the
-            // end of buf holds serialized plaintext records before encryption.
+            // residue in freed heap memory (SEC-0019).
             if (self.options.encryption_key != null) {
                 encryption.secureZero(buf);
             }
             self.allocator.free(buf);
         }
 
-        // Serialize all records into the output buffer.
-        // When a thread pool is available and the batch has enough
-        // records, serialization runs in parallel (PAR-0002).
-        const use_parallel = self.options.thread_pool != null and payloads.len > 1;
-
-        if (use_parallel) {
-            // Pre-compute per-record output offsets.
-            const offsets = try self.allocator.alloc(usize, payloads.len);
-            defer self.allocator.free(offsets);
-
-            // Build parallel-friendly pointer/length arrays from the payload slices.
-            const payload_ptrs = try self.allocator.alloc([*]const u8, payloads.len);
-            defer self.allocator.free(payload_ptrs);
-            const payload_lens = try self.allocator.alloc(usize, payloads.len);
-            defer self.allocator.free(payload_lens);
-
-            const is_encrypted = self.options.encryption_key != null;
-
-            var off: usize = 0;
-            for (payloads, 0..) |payload, i| {
-                payload_ptrs[i] = payload.ptr;
-                payload_lens[i] = payload.len;
-                offsets[i] = off;
-                const rec_size = record.HEADER_SIZE + payload.len + record.CRC_SIZE;
-                if (is_encrypted) {
-                    off += encryption.ENCRYPTION_OVERHEAD + rec_size;
-                } else {
-                    off += rec_size;
-                }
-            }
-
-            // For encrypted mode, allocate a plaintext scratch buffer with
-            // per-record regions so parallel workers don't share scratch space.
-            var pt_buf: ?[]u8 = null;
-            var pt_offsets_buf: ?[]usize = null;
-            defer if (pt_buf) |b| {
-                encryption.secureZero(b);
-                self.allocator.free(b);
-            };
-            defer if (pt_offsets_buf) |o| self.allocator.free(o);
-
-            if (is_encrypted) {
-                var total_pt: usize = 0;
-                pt_offsets_buf = try self.allocator.alloc(usize, payloads.len);
-                for (payloads, 0..) |payload, i| {
-                    pt_offsets_buf.?[i] = total_pt;
-                    total_pt += record.HEADER_SIZE + payload.len + record.CRC_SIZE;
-                }
-                pt_buf = try self.allocator.alloc(u8, total_pt);
-            }
-
-            const ctx = ParallelSerializeCtx{
-                .buf = buf.ptr,
-                .offsets = offsets.ptr,
-                .lsns = lsns.ptr,
-                .payloads = payload_ptrs.ptr,
-                .payload_lens = payload_lens.ptr,
-                .encrypted = is_encrypted,
-                .enc_key = if (self.options.encryption_key) |*key| key else null,
-                .pt_buf = if (pt_buf) |b| b.ptr else null,
-                .pt_offsets = if (pt_offsets_buf) |o| o.ptr else null,
-            };
-
-            const count: u32 = @intCast(payloads.len);
-            const n_chunks = @min(count, MAX_SERIALIZE_CHUNKS);
-            const chunk_size = (count + n_chunks - 1) / n_chunks;
-
-            var chunks: [MAX_SERIALIZE_CHUNKS]SerializeChunk = undefined;
-            var batch_tasks: [MAX_SERIALIZE_CHUNKS]tp.BatchTask = undefined;
-            var n: u32 = 0;
-            var start: u32 = 0;
-            while (start < count) {
-                const end = @min(start + chunk_size, count);
-                chunks[n] = .{ .ctx = &ctx, .start = start, .end = end };
-                batch_tasks[n] = .{ .task_fn = &SerializeChunk.run, .ctx = @ptrCast(&chunks[n]) };
-                n += 1;
-                start = end;
-            }
-
-            var wg = self.options.thread_pool.?.waitGroup();
-            // The pool may accept all, some or none of the chunks (shutting
-            // down or queue full); the rest is serialized here.
-            if (self.options.thread_pool.?.submitBatch(batch_tasks[0..n], .{ .wait_group = &wg })) |_| {
-                wg.wait();
-            } else |_| {}
-            for (chunks[0..n]) |*chunk| {
-                if (chunk.done) continue;
-                for (chunk.start..chunk.end) |i| serializeOneRecord(&ctx, i);
-            }
-        } else {
-            // Sequential serialization (original path).
-            var offset: usize = 0;
-            for (payloads, 0..) |payload, i| {
-                const rec_size = record.HEADER_SIZE + payload.len + record.CRC_SIZE;
-
-                if (self.options.encryption_key) |*key| {
-                    const enc_size = encryption.ENCRYPTION_OVERHEAD + rec_size;
-                    // Serialize the plaintext into a scratch region at the buffer
-                    // tail, then encrypt it into its final position at `offset`.
-                    // For the LAST record this scratch (buf[total_size-rec_size..])
-                    // exactly aliases encryptInto's ciphertext output region. That
-                    // is safe because AES-256-GCM is CTR mode (see encryption.zig
-                    // encryptInto / decryptRecordInPlace, SEC-0003): the keystream
-                    // XOR is applied low-to-high with dst == src, so each byte is
-                    // consumed before it is overwritten. The per-record `+40`
-                    // ENCRYPTION_OVERHEAD guarantees no NON-last record's ciphertext
-                    // write ever reaches a not-yet-serialized record's scratch
-                    // (proven across 200k batch shapes; see PERF-0027 / QA-0084).
-                    // Do NOT reverse the copy direction or share scratch across
-                    // records without re-checking this invariant.
-                    const pt_start = total_size - rec_size;
-                    record.serializeInto(buf[pt_start..][0..rec_size], lsns[i], payload);
-                    encryption.encryptInto(buf[offset..][0..enc_size], key, buf[pt_start..][0..rec_size]);
-                    offset += enc_size;
-                } else {
-                    record.serializeInto(buf[offset..][0..rec_size], lsns[i], payload);
-                    offset += rec_size;
-                }
-            }
+        const offsets = try self.allocator.alloc(usize, payloads.len);
+        defer self.allocator.free(offsets);
+        var offset: usize = 0;
+        for (payloads, offsets) |payload, *o| {
+            o.* = offset;
+            offset += record.HEADER_SIZE + payload.len + record.CRC_SIZE;
+            if (self.options.encryption_key != null) offset += encryption.ENCRYPTION_OVERHEAD;
         }
+
+        // Serialize all records into the output buffer, in parallel if there
+        // is a thread pool (PAR-0002).
+        batch_serialize.serialize(&.{
+            .buf = buf,
+            .offsets = offsets,
+            .lsns = lsns,
+            .payloads = payloads,
+            .key = if (self.options.encryption_key) |*key| key else null,
+        }, self.options.thread_pool);
 
         const last_lsn = lsns[lsns.len - 1];
 
