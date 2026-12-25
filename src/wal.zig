@@ -293,7 +293,7 @@ pub const WriteAheadLog = struct {
         // best-effort — telemetry never propagates to the caller.
         if (observability.enabled) {
             replay_span.setIntAttribute("wal.replay.start_lsn", 0) catch {};
-            replay_span.setIntAttribute("wal.replay.end_lsn", @intCast(info.last_lsn)) catch {};
+            replay_span.setIntAttribute("wal.replay.end_lsn", std.math.cast(i64, info.last_lsn) orelse std.math.maxInt(i64)) catch {};
         }
         // A log cut at a record boundary looks complete. The sidecar of the
         // last clean shutdown is the only witness.
@@ -528,7 +528,8 @@ pub const WriteAheadLog = struct {
     /// Increments the LSN, serialises and writes the record, and — unless
     /// `options.manual_sync` is true — issues an `fsync`.
     ///
-    /// Returns the LSN assigned to this record.
+    /// Returns the LSN assigned to this record, or `error.InvalidLsn` after
+    /// the highest one.
     ///
     /// A failed write is undone and leaves the log usable. When it cannot be
     /// undone, or the `fsync` fails, the log refuses all further operations
@@ -545,7 +546,9 @@ pub const WriteAheadLog = struct {
         self.mu.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
         defer self.mu.unlock(std.Io.Threaded.global_single_threaded.io());
         const before = self.file_end;
-        const lsn = try self.appendWithLsnLocked(self.current_lsn + 1, payload);
+        if (self.poisoned) return error.WalPoisoned;
+        const next_lsn = std.math.add(u64, self.current_lsn, 1) catch return error.InvalidLsn;
+        const lsn = try self.appendWithLsnLocked(next_lsn, payload);
         bytes_written = self.file_end - before;
         ok = true;
         return lsn;
@@ -662,7 +665,7 @@ pub const WriteAheadLog = struct {
         defer self.allocator.free(lsns);
         var next_lsn = self.current_lsn;
         for (lsns) |*l| {
-            next_lsn += 1;
+            next_lsn = std.math.add(u64, next_lsn, 1) catch return error.InvalidLsn;
             l.* = next_lsn;
         }
 
@@ -1001,7 +1004,7 @@ pub const WriteAheadLog = struct {
         self.reopenOrPoison();
         if (self.poisoned) return error.WalPoisoned;
         self.bytes_since_compact = 0;
-        self.appends_since_sync = 0; // finalizeTempFile already fsynced (QA-0036)
+        if (rewritten) self.appends_since_sync = 0; // finalizeTempFile already fsynced (QA-0036)
         if (rewritten) self.markSynced();
         atomic.syncDir(self.dir, self.file) catch |err| {
             wal_log.warn("compaction replaced '{s}', but syncing its directory failed: {s}", .{ self.filename, @errorName(err) });

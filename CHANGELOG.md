@@ -23,6 +23,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A log emptied by `truncateAfter` continues after the given LSN instead of at 1; with `checkpoint`, an emptied log keeps its last LSN across a restart at any point (SONNY-8476).
 - Atomic file writes close their temporary file once when the directory cannot be synced (SONNY-8476).
 - A log works in a directory that may be written but not read (SONNY-8476).
+- Every error code of a sync is returned as an error, and an interrupted sync is repeated (SONNY-8476).
+- Reading encrypted records of growing size handles a failed allocation (SONNY-8476).
+- Compaction checks that it copied every byte before it replaces the file, and one without effect no longer counts as a sync for `sync_every_n` (SONNY-8476).
+- Appending after LSN 2^64-1 returns `InvalidLsn` (SONNY-8476).
 
 ## [0.1.29] - 2026-12-21
 

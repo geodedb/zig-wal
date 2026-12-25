@@ -408,6 +408,46 @@ test "error state: every error of a sync is returned" {
     }
 }
 
+test "error state: compaction copies every record when the kernel stops early" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    {
+        var wal = try WriteAheadLog.init(testing.allocator, tmp.dir, NAME, .{ .zero_copy_compaction = true });
+        defer wal.deinit();
+        for ([_][]const u8{ "a", "b", "c" }) |p| _ = try wal.append(p);
+        try (try runWithFault(.{ .nr = .copy_file_range, .err = .SUCCESS }, .{ .compact = 1 }, &wal));
+    }
+    try expectRecords(tmp.dir, .{}, &.{ "b", "c" });
+}
+
+test "error state: a compaction without effect does not count as a sync" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var wal = try WriteAheadLog.init(testing.allocator, tmp.dir, NAME, .{ .sync_every_n = 3 });
+    defer wal.deinit();
+    for ([_][]const u8{ "a", "b" }) |p| _ = try wal.append(p);
+    try wal.compact(0);
+    _ = try wal.append("c");
+    try testing.expectEqual(wal.file_end, wal.synced.end);
+}
+
+test "error state: the last LSN there is ends the log" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const max = std.math.maxInt(u64);
+    {
+        var wal = try WriteAheadLog.init(testing.allocator, tmp.dir, NAME, .{});
+        defer wal.deinit();
+        _ = try wal.appendWithLsn(max - 1, "a");
+        try testing.expectError(error.InvalidLsn, wal.appendBatch(&.{ "b", "c" }));
+        try testing.expectEqual(max, try wal.append("b"));
+        try testing.expectError(error.InvalidLsn, wal.append("c"));
+        try testing.expectError(error.InvalidLsn, wal.appendBatch(&.{"c"}));
+    }
+    try expectRecords(tmp.dir, .{}, &.{ "a", "b" });
+}
+
 test "error state: a temp file left by a stopped compaction is harmless" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();

@@ -277,7 +277,12 @@ pub fn compactAnchored(
         dir.deleteFile(std.Io.Threaded.global_single_threaded.io(), tmp_name) catch {};
     }
 
-    const bytes_written = try bulkCopy(src, tmp, zero_copy, kept_offset);
+    const expected = file_len - kept_offset;
+    var bytes_written = try bulkCopy(src, tmp, zero_copy, kept_offset);
+    // copy_file_range may stop before the end on some file systems; copy
+    // again from the start. The file must hold all that was validated.
+    if (zero_copy and bytes_written < expected) bytes_written = try userSpaceCopy(src, tmp, kept_offset);
+    if (bytes_written != expected) return error.UnexpectedEndOfFile;
 
     try finalizeTempFile(dir, tmp, tmp_name, filename);
 
