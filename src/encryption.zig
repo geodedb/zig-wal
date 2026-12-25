@@ -204,6 +204,9 @@ pub fn readEncryptedBlobReuse(
         if (buf.len < total_on_disk) {
             secureZero(buf); // SEC-0029: clear old content before free
             allocator.free(buf);
+            // The caller frees it too, so it must not see the old one if the
+            // allocation fails.
+            reuse_buf.* = null;
             reuse_buf.* = try allocator.alloc(u8, total_on_disk);
         } else {
             // Existing buffer is large enough — secureZero only the used

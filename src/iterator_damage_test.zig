@@ -7,6 +7,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const record = @import("record.zig");
+const recovery = @import("recovery.zig");
 const wal_mod = @import("wal.zig");
 
 const WriteAheadLog = wal_mod.WriteAheadLog;
@@ -164,6 +165,33 @@ test "iterator: goes on after memory ran out" {
         try expectNext(&it, 3);
         try testing.expect(try it.next() == null);
     }
+}
+
+fn scanAndIterate(allocator: std.mem.Allocator, dir: std.Io.Dir) !void {
+    const file = try dir.openFile(testIo(), NAME, .{});
+    var it = blk: {
+        errdefer file.close(testIo());
+        const info = try recovery.recoverWithKey(allocator, file, &KEY);
+        try testing.expectEqual(@as(u64, 3), info.last_lsn);
+        break :blk try Iterator.init(allocator, file, 0, KEY);
+    };
+    defer it.deinit();
+    while (try it.next()) |e| {
+        var entry = e;
+        entry.deinit();
+    }
+}
+
+test "iterator: memory runs out while encrypted records grow" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    {
+        var wal = try WriteAheadLog.init(testing.allocator, tmp.dir, NAME, .{ .encryption_key = KEY });
+        defer wal.deinit();
+        const payload: [40_000]u8 = @splat('p');
+        for ([_]usize{ 10, 1_000, 40_000 }) |len| _ = try wal.append(payload[0..len]);
+    }
+    try testing.checkAllAllocationFailures(testing.allocator, scanAndIterate, .{tmp.dir});
 }
 
 fn openFiles() !usize {
