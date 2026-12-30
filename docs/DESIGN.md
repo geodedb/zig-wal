@@ -506,14 +506,25 @@ instances. Callers managing multiple WAL instances (e.g., Geode graph WAL +
 Raft consensus WAL) should use an external event loop or `thread_pool.ThreadPool`
 for coordination. The WAL library does not provide multiplexing primitives.
 
-### Recovery & Compaction: Sequential by Design
+### Recovery and compaction
 
-Recovery must stop at the first corrupt record for correct truncation
-semantics, making the scan fundamentally sequential. Compaction runs the same
-validated scan (CRC, AES-GCM tag, LSN monotonicity) and refuses to rewrite a
-log with any byte that is not part of a valid record, because the log can be
-damaged after recovery validated it on open (SONNY-6620; this replaces
-SEC-0027's header-only plaintext scan). Both are I/O-bound, not CPU-bound.
+Recovery walks the log in order and stops at the first invalid record.
+Compaction checks the file again under the WAL lock. Damage can occur
+after the log is opened, so a rewrite requires verification of every
+byte in the file (SONNY-6620).
+
+For plaintext logs of at least 1 MiB on a multithreaded host, the
+compaction scan reads windows of at most 8 MiB. The caller finds whole
+records and checks increasing sequence numbers across window boundaries.
+Up to three workers and the caller verify disjoint groups of records
+using the standard record decoder. The caller handles any remaining
+groups if a worker cannot start. This bounds memory use and reduces
+the time readers can spend waiting for a checkpoint (SONNY-738).
+
+The parallel scan can accept only a complete log. If it cannot verify
+the whole file, the streaming scan starts at the beginning to determine
+the valid prefix. It also handles encrypted files, small logs and records
+larger than a window. Compaction refuses to rewrite a partial log.
 
 ## 7. Implementation Plan
 
