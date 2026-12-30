@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.31] - 2026-12-30
+
+### Fixed
+
+- Run the release signature check with the CI catalog's updated signing
+  image. No change to WAL recovery or checkpoint behavior since 0.1.30
+  (SONNY-738).
+
 ## [0.1.30] - 2026-12-30
 
 ### Changed
@@ -33,6 +41,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Documentation and examples
 
 [Unreleased]: https://gitlab.devnw.com/zig/wal/-/commits/main
+[0.1.31]: https://gitlab.devnw.com/zig/wal/-/compare/v0.1.30...v0.1.31
 [0.1.30]: https://gitlab.devnw.com/zig/wal/-/compare/v0.1.29...v0.1.30
 
 ## [0.1.28] - 2026-12-14
