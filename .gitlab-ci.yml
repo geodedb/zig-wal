@@ -27,21 +27,23 @@ include:
       tags: ["company", "linux", amd64]
 
   # SBOM
+  # The catalog installs its tools inside the build container. Follow
+  # zig/thread-pool for these four stock catalog jobs.
   - component: gitlab.devnw.com/platform/ci-catalog/sbom-generate@v1.63.1
     inputs:
-      tags: ["company", "linux", amd64]
+      tags: [container-build, linux, amd64]
   - component: gitlab.devnw.com/platform/ci-catalog/sbom-scan@v1.63.1
     inputs:
-      tags: ["company", "linux", amd64]
+      tags: [container-build, linux, amd64]
 
   # Release
   - component: gitlab.devnw.com/platform/ci-catalog/release-semantic@v1.63.1
     inputs:
-      tags: ["company", "linux", amd64]
+      tags: [container-build, linux, amd64]
       release_auth: job_token
   - component: gitlab.devnw.com/platform/ci-catalog/zig-version-tag-check@v1.63.1
     inputs:
-      tags: ["company", "linux", amd64]
+      tags: [container-build, linux, amd64]
 
 variables:
   # The company runner uses a non-root UID. The full Bookworm image
