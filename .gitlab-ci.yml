@@ -44,6 +44,9 @@ include:
       tags: ["company", "linux", amd64]
 
 variables:
+  # The company runner uses a non-root UID. The full Bookworm image
+  # supplies build tools, GnuPG and curl without installing packages at runtime.
+  WAL_BUILD_IMAGE: "python:3.15-bookworm@sha256:24821a1f4b9c4e486aa3f4229dee2c509587aa71e52141ed8bb7aca96f83ab14"
   ZIG_VERSION: "0.16.0"
   ZIG_GLOBAL_CACHE_DIR: "$CI_PROJECT_DIR/.zig-global-cache"
 
@@ -59,7 +62,7 @@ stages:
 
 # Zig installation template (SEC-R6-02: SHA-256 verified via ziglang.org index)
 .install-zig: &install-zig
-  - apt-get update && apt-get install -y curl xz-utils python3
+  - for tool in curl tar xz sha256sum python3 git; do command -v "$tool" || exit 1; done
   - |
     if [ ! -f "zig-${ZIG_VERSION}/zig" ]; then
       ARCH=$(uname -m)
@@ -78,7 +81,7 @@ stages:
       fi
       TARBALL="${ARCHIVE_NAME}.tar.xz"
       INDEX_FILE=$(mktemp)
-      curl -fsSL "https://ziglang.org/download/index.json" -o "${INDEX_FILE}"
+      curl --retry 3 --retry-delay 2 -fsSL "https://ziglang.org/download/index.json" -o "${INDEX_FILE}"
       EXPECTED_HASH=$(ZIG_VER="${ZIG_VERSION}" ZIG_ARCH_KEY="${ZIG_ARCH}-linux" ZIG_IDX="${INDEX_FILE}" \
         python3 -c "
     import json, os, sys
@@ -89,7 +92,7 @@ stages:
     print(h)
     ")
       rm -f "${INDEX_FILE}"
-      curl -fsSL "https://ziglang.org/download/${ZIG_VERSION}/${TARBALL}" -o "${TARBALL}"
+      curl --retry 3 --retry-delay 2 -fsSL "https://ziglang.org/download/${ZIG_VERSION}/${TARBALL}" -o "${TARBALL}"
       echo "${EXPECTED_HASH}  ${TARBALL}" | sha256sum --check --strict
       tar -xJf "${TARBALL}"
       mv "${ARCHIVE_NAME}" "zig-${ZIG_VERSION}"
@@ -116,7 +119,7 @@ stages:
 
 prepare-zig:
   stage: prepare
-  image: debian:bookworm-slim
+  image: $WAL_BUILD_IMAGE
   script:
     - *install-zig
   cache:
@@ -127,6 +130,7 @@ prepare-zig:
 # Override zig-format component to use the project's ZIG_VERSION.
 # The v1.2.1 component defaults to 0.14.0 and does not accept a version input.
 zig-format:
+  image: $WAL_BUILD_IMAGE
   cache:
     key: "zig-toolchain-${ZIG_VERSION}-linux-amd64"
     paths: ["zig-${ZIG_VERSION}/"]
@@ -140,7 +144,7 @@ build:
   cache: *zig-cache
   after_script: *trim-zig-cache
   stage: build
-  image: debian:bookworm-slim
+  image: $WAL_BUILD_IMAGE
   before_script:
     - *install-zig
   script:
@@ -154,7 +158,7 @@ test:
   cache: *zig-cache
   after_script: *trim-zig-cache
   stage: test
-  image: debian:bookworm-slim
+  image: $WAL_BUILD_IMAGE
   before_script:
     - *install-zig
   script:
@@ -167,7 +171,7 @@ test-integration:
   cache: *zig-cache
   after_script: *trim-zig-cache
   stage: test
-  image: debian:bookworm-slim
+  image: $WAL_BUILD_IMAGE
   before_script:
     - *install-zig
   script:
@@ -180,7 +184,7 @@ test-release-safe:
   cache: *zig-cache
   after_script: *trim-zig-cache
   stage: test
-  image: debian:bookworm-slim
+  image: $WAL_BUILD_IMAGE
   before_script:
     - *install-zig
   script:
@@ -193,7 +197,7 @@ test-release-fast:
   cache: *zig-cache
   after_script: *trim-zig-cache
   stage: test
-  image: debian:bookworm-slim
+  image: $WAL_BUILD_IMAGE
   before_script:
     - *install-zig
   script:
@@ -205,7 +209,7 @@ test-integration-release-safe:
   cache: *zig-cache
   after_script: *trim-zig-cache
   stage: test
-  image: debian:bookworm-slim
+  image: $WAL_BUILD_IMAGE
   before_script:
     - *install-zig
   script:
@@ -217,7 +221,7 @@ test-integration-release-fast:
   cache: *zig-cache
   after_script: *trim-zig-cache
   stage: test
-  image: debian:bookworm-slim
+  image: $WAL_BUILD_IMAGE
   before_script:
     - *install-zig
   script:
@@ -230,7 +234,7 @@ test-release-small:
   cache: *zig-cache
   after_script: *trim-zig-cache
   stage: test
-  image: debian:bookworm-slim
+  image: $WAL_BUILD_IMAGE
   before_script:
     - *install-zig
   script:
@@ -249,7 +253,7 @@ fuzz:
   cache: *zig-cache
   after_script: *trim-zig-cache
   stage: fuzz
-  image: debian:bookworm-slim
+  image: $WAL_BUILD_IMAGE
   before_script:
     - *install-zig
   script:
@@ -274,7 +278,7 @@ bench-regression:
   cache: *zig-cache
   after_script: *trim-zig-cache
   stage: fuzz
-  image: debian:bookworm-slim
+  image: $WAL_BUILD_IMAGE
   before_script:
     - *install-zig
   script:
@@ -299,7 +303,7 @@ bench-regression:
 # against the validated FIPS backend. Linux-only; MR + default-branch.
 fips-deps:
   stage: build
-  image: debian:bookworm-slim
+  image: $WAL_BUILD_IMAGE
   # Pin to x86: fips-deps hands a compiled OpenSSL to test-fips as an
   # artifact, so both jobs must run on the same CPU architecture.
   tags: [company, linux, amd64]
@@ -307,7 +311,8 @@ fips-deps:
     # wget + sudo + gnupg: required by scripts/install-openssl-fips.sh (copy
     # of devnw/zig/fips' script; it fetches/verifies OpenSSL via wget + gpg and
     # installs via sudo, a no-op wrapper as root in the container).
-    - apt-get update && apt-get install -y --no-install-recommends build-essential perl curl wget sudo gnupg xz-utils ca-certificates
+    - mkdir -p "$CI_PROJECT_DIR/.openssl-fips"
+    - for tool in cc make perl gpg; do command -v "$tool" || exit 1; done
     - wget -q https://www.openssl-library.org/source/pubkeys.asc -O /tmp/openssl-pubkeys.asc
     - gpg --batch --import /tmp/openssl-pubkeys.asc
   script:
@@ -315,7 +320,7 @@ fips-deps:
     # be uploaded, so build into a project-relative prefix. OPENSSL_VERSION is
     # pinned because the script's "latest 3.x" resolver no longer finds a 3.x
     # tag now that 4.x is the latest release (same pin as devnw/zig/fts-storage).
-    - OPENSSL_PREFIX="$CI_PROJECT_DIR/.openssl-fips" OPENSSL_VERSION="3.6.5" REQUIRE_GPG=1 make deps
+    - JOBS=3 OPENSSL_PREFIX="$CI_PROJECT_DIR/.openssl-fips" OPENSSL_VERSION="3.6.5" REQUIRE_GPG=1 make deps
   artifacts:
     paths:
       - .openssl-fips/
@@ -328,7 +333,7 @@ test-fips:
   cache: *zig-cache
   after_script: *trim-zig-cache
   stage: test
-  image: debian:bookworm-slim
+  image: $WAL_BUILD_IMAGE
   tags: [company, linux, amd64]
   before_script:
     - *install-zig
@@ -343,10 +348,8 @@ test-fips:
 # SONNY-4778: tools must not redirect Git operations into this worktree.
 hook-env-regression:
   stage: lint
-  image: python:3.15-slim-bookworm
+  image: $WAL_BUILD_IMAGE
   tags: [company, linux, amd64]
-  before_script:
-    - apt-get update -qq && apt-get install -y --no-install-recommends git
   script:
     - python3 scripts/test_hook_env.py
 
@@ -354,11 +357,10 @@ test-source-package:
   cache: *zig-cache
   after_script: *trim-zig-cache
   stage: test
-  image: debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
+  image: $WAL_BUILD_IMAGE
   tags: [company, linux, amd64]
   before_script:
     - *install-zig
-    - apt-get install -y --no-install-recommends git
   script:
     - python3 scripts/check_source_package.py --jobs 2
   needs:
@@ -367,16 +369,14 @@ test-source-package:
 
 release-signature-regression:
   stage: lint
-  image: python:3.15-slim-bookworm
+  image: $WAL_BUILD_IMAGE
   tags: [company, linux, amd64]
-  before_script:
-    - apt-get update -qq && apt-get install -y --no-install-recommends gnupg
   script:
     - python3 scripts/test_release_signature.py
 
 test-portable-entropy-macos:
   stage: test
-  tags: [container-build, linux, amd64]
+  tags: [dedicated, macos, arm]
   timeout: 10m
   interruptible: true
   needs: []
@@ -408,7 +408,7 @@ test-portable-entropy-macos:
         fi
         TARBALL="${ARCHIVE_NAME}.tar.xz"
         INDEX_FILE=$(mktemp)
-        curl -fsSL "https://ziglang.org/download/index.json" -o "${INDEX_FILE}"
+        curl --retry 3 --retry-delay 2 -fsSL "https://ziglang.org/download/index.json" -o "${INDEX_FILE}"
         EXPECTED_HASH=$(ZIG_VER="${ZIG_VERSION}" ZIG_ARCH_KEY="${ZIG_ARCH}-${ZIG_OS}" ZIG_IDX="${INDEX_FILE}" \
           python3 -c "
       import json, os, sys
@@ -419,7 +419,7 @@ test-portable-entropy-macos:
       print(h)
       ")
         rm -f "${INDEX_FILE}"
-        curl -fsSL "https://ziglang.org/download/${ZIG_VERSION}/${TARBALL}" -o "${TARBALL}"
+        curl --retry 3 --retry-delay 2 -fsSL "https://ziglang.org/download/${ZIG_VERSION}/${TARBALL}" -o "${TARBALL}"
         ZIG_ARCHIVE="${TARBALL}" ZIG_SHA256="${EXPECTED_HASH}" python3 -c 'import hashlib, os; p=os.environ["ZIG_ARCHIVE"]; actual=hashlib.sha256(open(p, "rb").read()).hexdigest(); assert actual == os.environ["ZIG_SHA256"], "Zig archive checksum mismatch"'
         tar -xJf "${TARBALL}"
         rm -rf "zig-${ZIG_VERSION}"
