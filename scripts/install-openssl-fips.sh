@@ -187,19 +187,29 @@ log "Configuring with enable-fips (prefix=${PREFIX})"
 ./Configure enable-fips --prefix="${PREFIX}" --openssldir="${PREFIX}/ssl" \
   -Wl,-rpath,"${PREFIX}/lib64" -Wl,-rpath,"${PREFIX}/lib"
 make -j"${JOBS}"
-sudo make install_sw install_ssldirs
-sudo make install_fips
+# A project-local build already owns its install directory. Keep the
+# existing system install path for operators using a protected prefix.
+install_in_prefix() {
+  if [[ -d "$PREFIX" && -w "$PREFIX" ]]; then
+    "$@"
+  else
+    sudo "$@"
+  fi
+}
+
+install_in_prefix make install_sw install_ssldirs
+install_in_prefix make install_fips
 
 # Locate the installed fips module + lib dir (lib64 on most x86_64).
 LIBDIR="${PREFIX}/lib64"; [ -d "${LIBDIR}/ossl-modules" ] || LIBDIR="${PREFIX}/lib"
 
 log "Running openssl fipsinstall"
-sudo "${PREFIX}/bin/openssl" fipsinstall \
+install_in_prefix "${PREFIX}/bin/openssl" fipsinstall \
   -out "${PREFIX}/ssl/fipsmodule.cnf" \
   -module "${LIBDIR}/ossl-modules/fips.so"
 
 log "Writing openssl.cnf activating fips + base providers"
-sudo tee "${PREFIX}/ssl/openssl.cnf" >/dev/null <<EOF
+install_in_prefix tee "${PREFIX}/ssl/openssl.cnf" >/dev/null <<EOF
 config_diagnostics = 1
 openssl_conf = openssl_init
 

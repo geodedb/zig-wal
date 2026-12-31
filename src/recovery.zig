@@ -239,6 +239,100 @@ pub const Split = struct {
     records_kept: u64 = 0,
 };
 
+/// Check large plaintext logs in bounded windows. Compaction runs with the
+/// WAL locked. A long serial walk otherwise stalls even unrelated readers
+/// behind the graph checkpoint. The existing streaming scan still handles
+/// encrypted logs, small files, large individual records and all partial or
+/// invalid input. This fast path never reports a prefix.
+const CompleteScan = struct {
+    const max_lanes = 4;
+    const window = 8 * 1024 * 1024;
+    const min_file = 1024 * 1024;
+
+    const Part = struct {
+        bytes: []const u8,
+        ok: bool = false,
+
+        fn check(self: *Part) void {
+            var rest = self.bytes;
+            while (rest.len != 0) {
+                // The caller has already bounded every frame. Deserialize
+                // every complete record including its normal integrity check.
+                const rec = record.deserialize(rest) catch return;
+                rest = rest[record.MIN_RECORD_SIZE + rec.payload.len ..];
+            }
+            self.ok = true;
+        }
+    };
+
+    fn verified(parts: []Part) bool {
+        var threads: [max_lanes - 1]std.Thread = undefined;
+        var n: usize = 0;
+        while (n + 1 < parts.len) : (n += 1) {
+            threads[n] = std.Thread.spawn(.{}, Part.check, .{&parts[n]}) catch break;
+        }
+        for (parts[n..]) |*part| part.check();
+        for (threads[0..n]) |worker| worker.join();
+        for (parts) |part| if (!part.ok) return false;
+        return true;
+    }
+
+    fn run(allocator: std.mem.Allocator, file: std.Io.File, split: *Split) !?RecoveryInfo {
+        if (@import("builtin").single_threaded) return null;
+        const io = std.Io.Threaded.global_single_threaded.io();
+        const size = file.length(io) catch return null;
+        if (size < min_file) return null;
+        const lanes = @min(max_lanes, std.Thread.getCpuCount() catch 1);
+        if (lanes < 2) return null;
+        const buf = allocator.alloc(u8, @intCast(@min(size, window))) catch return null;
+        defer allocator.free(buf);
+
+        var pending = split.*;
+        var info = RecoveryInfo{ .last_lsn = 0, .record_count = 0, .valid_end = 0 };
+        while (info.valid_end < size) {
+            const want: usize = @intCast(@min(size - info.valid_end, buf.len));
+            if (try file.readPositionalAll(io, buf[0..want], info.valid_end) != want) return null;
+            var parts: [max_lanes]Part = undefined;
+            var n: usize = 0;
+            var start: usize = 0;
+            var pos: usize = 0;
+            // Partition only at record boundaries. Keep LSN validation and
+            // watermark bookkeeping in file order. The split is published
+            // only after every byte in every window has passed validation.
+            while (want - pos >= record.MIN_RECORD_SIZE) {
+                const len = std.mem.readInt(u32, buf[pos + 8 ..][0..4], .little);
+                if (len > record.MAX_RECORD_SIZE - record.MIN_RECORD_SIZE) return null;
+                const frame = record.MIN_RECORD_SIZE + len;
+                if (frame > want - pos) break;
+                const lsn = std.mem.readInt(u64, buf[pos..][0..8], .little);
+                if (info.record_count > 0 and lsn <= info.last_lsn) return null;
+                info.last_lsn = lsn;
+                info.last_record_start = info.valid_end;
+                info.valid_end += frame;
+                info.record_count += 1;
+                noteSplit(&pending, &info);
+                pos += frame;
+                if (n + 1 < lanes and pos >= want * (n + 1) / lanes) {
+                    parts[n] = .{ .bytes = buf[start..pos] };
+                    start = pos;
+                    n += 1;
+                }
+            }
+            if (pos == 0) return null;
+            if (start < pos) {
+                parts[n] = .{ .bytes = buf[start..pos] };
+                n += 1;
+            }
+            if (!verified(parts[0..n])) return null;
+            // At a window boundary, read the next partial record from its
+            // beginning. A record larger than the window takes the serial path.
+        }
+        if (try file.length(io) != size) return null;
+        split.* = pending;
+        return info;
+    }
+};
+
 /// Scan `file` from the beginning exactly like `recoverWithKey` (CRC, AEAD,
 /// LSN monotonicity, SEC-0038 mode check) and record in `split` where the
 /// valid records cross `split.up_to_lsn`. The caller compares the returned
@@ -250,6 +344,9 @@ pub fn scanSplitWithKey(
     key: ?*const [32]u8,
     split: *Split,
 ) !RecoveryInfo {
+    if (key == null) {
+        if (try CompleteScan.run(allocator, file, split)) |complete| return complete;
+    }
     return scanForward(allocator, file, key, null, split);
 }
 
@@ -280,6 +377,11 @@ fn scanForward(
         allocator.free(buf);
     };
 
+    // Allocate the plaintext scratch once per scan. A fresh 64 KiB scratch
+    // inside the loop fills the whole array for every small record in
+    // safety builds. A short tail always ends the scan before verification
+    // or advancement, regardless of bytes left from the previous record.
+    var stack_buf: [STACK_READ_THRESHOLD + record.CRC_SIZE]u8 = undefined;
     while (true) {
         // ── Peek: detect encrypted vs plaintext ──────────────────────────────
         // Read DETECT_PEEK_SIZE bytes (blob_len + magic) to decide which
@@ -338,7 +440,6 @@ fn scanForward(
             if (record.HEADER_SIZE + tail_len > record.MAX_RECORD_SIZE) break;
 
             if (tail_len <= STACK_READ_THRESHOLD + record.CRC_SIZE) {
-                var stack_buf: [STACK_READ_THRESHOLD + record.CRC_SIZE]u8 = undefined;
                 const tail = stack_buf[0..tail_len];
 
                 const n = try src.readPositionalAll(std.Io.Threaded.global_single_threaded.io(), tail, 0);
@@ -1051,4 +1152,120 @@ test "recoverFrom: rejects non-monotonic LSN at checkpoint boundary (SEC NEW-1)"
     const inc_info = try recoverFrom(allocator, file, ckpt);
     try std.testing.expectEqual(@as(u64, 3), inc_info.last_lsn);
     try std.testing.expectEqual(ckpt.valid_end, inc_info.valid_end);
+}
+
+test "recovery and compaction preserve exact boundaries across reused scratch and short tails" {
+    const allocator = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(io, "sizes.log", .{ .read = true });
+    defer file.close(io);
+    const payload = try allocator.alloc(u8, STACK_READ_THRESHOLD + 1);
+    defer allocator.free(payload);
+    const sizes = [_]usize{ STACK_READ_THRESHOLD, 1, 0, STACK_READ_THRESHOLD + 1, 3, STACK_READ_THRESHOLD - 1, 17 };
+    var offsets: [sizes.len + 1]u64 = @splat(0);
+    for (sizes, 0..) |n, i| {
+        @memset(payload[0..n], @intCast(i + 1));
+        const bytes = try record.serialize(allocator, i + 1, payload[0..n]);
+        defer allocator.free(bytes);
+        try file.writeStreamingAll(io, bytes);
+        offsets[i + 1] = offsets[i] + bytes.len;
+    }
+    // A final short read must never consume bytes left by a prior record.
+    const last = try record.serialize(allocator, sizes.len + 1, payload[0..17]);
+    defer allocator.free(last);
+    try file.writeStreamingAll(io, last[0 .. last.len - 1]);
+    for (0..sizes.len + 1) |cut| {
+        var split = Split{ .up_to_lsn = cut };
+        const all = try scanSplitWithKey(allocator, file, null, &split);
+        try std.testing.expectEqual(@as(u64, sizes.len), all.record_count);
+        try std.testing.expectEqual(offsets[sizes.len], all.valid_end);
+        try std.testing.expectEqual(offsets[sizes.len - 1], all.last_record_start);
+        try std.testing.expectEqual(sizes.len - cut, split.records_kept);
+        try std.testing.expectEqual(if (cut < sizes.len) @as(?u64, offsets[cut]) else null, split.first_kept_offset);
+        const prefix = try recoverUpToWithKey(allocator, file, null, cut);
+        try std.testing.expectEqual(offsets[cut], prefix.valid_end);
+        try std.testing.expectEqual(cut, prefix.last_lsn);
+        try std.testing.expectEqual(cut < sizes.len, prefix.stopped_at_watermark);
+    }
+}
+
+test "compaction scan agrees with streaming recovery across windows and falls back on a torn tail" {
+    const a = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(io, "windows.log", .{ .read = true });
+    defer file.close(io);
+    const payload = [_]u8{0x57} ** 4093;
+    const len = record.MIN_RECORD_SIZE + payload.len;
+    const crosses = CompleteScan.window / len;
+    const total = crosses + 6;
+    var buf: [len]u8 = undefined;
+    for (1..total + 1) |lsn| {
+        record.serializeInto(&buf, lsn, &payload);
+        try file.writeStreamingAll(io, &buf);
+    }
+    try std.testing.expect(CompleteScan.window % len != 0);
+    const original = Split{ .up_to_lsn = crosses };
+    var expected = original;
+    const reference = try scanForward(a, file, null, null, &expected);
+    try std.testing.expectEqual(@as(u64, total * len), reference.valid_end);
+    try std.testing.expectEqual(@as(u64, 6), expected.records_kept);
+    try std.testing.expectEqual(@as(?u64, crosses * len), expected.first_kept_offset);
+    var actual = original;
+    const complete = try CompleteScan.run(a, file, &actual);
+    if (!@import("builtin").single_threaded and (std.Thread.getCpuCount() catch 1) > 1) {
+        try std.testing.expect(complete != null);
+        try std.testing.expectEqualDeep(reference, complete.?);
+        try std.testing.expectEqualDeep(expected, actual);
+    }
+
+    var storage: [1]u8 = undefined;
+    var small = std.heap.FixedBufferAllocator.init(&storage);
+    actual = original;
+    const fallback = try scanSplitWithKey(small.allocator(), file, null, &actual);
+    try std.testing.expectEqualDeep(reference, fallback);
+    try std.testing.expectEqualDeep(expected, actual);
+
+    try file.setLength(io, total * len - 1);
+    actual = original;
+    try std.testing.expect(try CompleteScan.run(a, file, &actual) == null);
+    try std.testing.expectEqualDeep(original, actual);
+    const partial = try scanSplitWithKey(a, file, null, &actual);
+    try std.testing.expectEqual(@as(u64, (total - 1) * len), partial.valid_end);
+    try std.testing.expectEqual(@as(u64, 5), actual.records_kept);
+    try std.testing.expectEqual(expected.first_kept_offset, actual.first_kept_offset);
+}
+
+test "compaction scan never counts records beyond a failed check or repeated sequence" {
+    const a = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(io, "boundary.log", .{ .read = true });
+    defer file.close(io);
+    const payload = [_]u8{0x57} ** 4096;
+    const len = record.MIN_RECORD_SIZE + payload.len;
+    const total = 512;
+    const stop = 341;
+    var buf: [len]u8 = undefined;
+    for (1..total + 1) |lsn| {
+        record.serializeInto(&buf, lsn, &payload);
+        try file.writeStreamingAll(io, &buf);
+    }
+    for ([_]bool{ false, true }) |duplicate| {
+        record.serializeInto(&buf, if (duplicate) stop else stop + 1, &payload);
+        if (!duplicate) buf[record.HEADER_SIZE + 13] = 0;
+        try file.writePositionalAll(io, &buf, stop * len);
+        const initial = Split{ .up_to_lsn = stop - 2 };
+        var split = initial;
+        try std.testing.expect(try CompleteScan.run(a, file, &split) == null);
+        try std.testing.expectEqualDeep(initial, split);
+        const result = try scanSplitWithKey(a, file, null, &split);
+        try std.testing.expectEqual(@as(u64, stop * len), result.valid_end);
+        try std.testing.expectEqual(@as(u64, stop), result.last_lsn);
+        try std.testing.expectEqual(@as(u64, 2), split.records_kept);
+    }
 }

@@ -29,6 +29,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Appending after LSN 2^64-1 returns `InvalidLsn` (SONNY-8476).
 - Tasks of the thread pool may append batches to the log that uses the same pool, and batches work after the pool is shut down (SONNY-8476).
 - Recovery finds valid records after a damaged one at any LSN distance; if there is too much to check, it returns `WalCorrupted` (SONNY-8476).
+## [0.1.31] - 2026-12-30
+
+### Fixed
+
+- Run the release signature check with the CI catalog's updated signing
+  image. No change to WAL recovery or checkpoint behavior since 0.1.30
+  (SONNY-738).
+
+## [0.1.30] - 2026-12-30
+
+### Changed
+
+- Reduce pauses during large plaintext checkpoints by scanning complete
+  records in bounded windows with up to four workers. Keep the original
+  validation rules and fall back to streaming recovery if needed.
+- Reuse scratch storage for short records during recovery (SONNY-738).
 
 ## [0.1.29] - 2026-12-21
 
@@ -46,7 +62,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - CI/CD pipeline with multi-optimization-level testing
 - Documentation and examples
 
-[Unreleased]: https://gitlab.com/devnw/zig/wal/-/commits/main
+[Unreleased]: https://gitlab.devnw.com/zig/wal/-/commits/main
+[0.1.31]: https://gitlab.devnw.com/zig/wal/-/compare/v0.1.30...v0.1.31
+[0.1.30]: https://gitlab.devnw.com/zig/wal/-/compare/v0.1.29...v0.1.30
 
 ## [0.1.28] - 2026-12-14
 
