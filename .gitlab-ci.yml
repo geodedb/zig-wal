@@ -10,38 +10,38 @@ default:
     - amd64
 
 include:
-  - component: gitlab.devnw.com/platform/ci-catalog/mr-policy@v1.64.2
+  - component: gitlab.devnw.com/platform/ci-catalog/mr-policy@v1.72.0
     inputs:
       image: registry.devnw.com/platform/ci-catalog/signing@sha256:5a0097d01491c6481908c15e9a9480dda9be306fc844ab7abccc2c8cb270ee71
   - project: platform/ci-catalog
     file: /workflow.yml
-    ref: v1.64.2
+    ref: v1.72.0
   # Security scanning
-  - component: gitlab.devnw.com/platform/ci-catalog/security-gitleaks@v1.63.1
+  - component: gitlab.devnw.com/platform/ci-catalog/security-gitleaks@v1.72.0
     inputs:
       tags: ["company", "linux", amd64]
 
   # Code quality
-  - component: gitlab.devnw.com/platform/ci-catalog/zig-format@v1.63.1
+  - component: gitlab.devnw.com/platform/ci-catalog/zig-format@v1.72.0
     inputs:
       tags: ["company", "linux", amd64]
 
   # SBOM
   # The catalog installs its tools inside the build container. Follow
   # zig/thread-pool for these four stock catalog jobs.
-  - component: gitlab.devnw.com/platform/ci-catalog/sbom-generate@v1.63.1
+  - component: gitlab.devnw.com/platform/ci-catalog/sbom-generate@v1.72.0
     inputs:
       tags: [container-build, linux, amd64]
-  - component: gitlab.devnw.com/platform/ci-catalog/sbom-scan@v1.63.1
+  - component: gitlab.devnw.com/platform/ci-catalog/sbom-scan@v1.72.0
     inputs:
       tags: [container-build, linux, amd64]
 
   # Release
-  - component: gitlab.devnw.com/platform/ci-catalog/release-semantic@v1.63.1
+  - component: gitlab.devnw.com/platform/ci-catalog/release-semantic@v1.72.0
     inputs:
       tags: [container-build, linux, amd64]
       release_auth: job_token
-  - component: gitlab.devnw.com/platform/ci-catalog/zig-version-tag-check@v1.63.1
+  - component: gitlab.devnw.com/platform/ci-catalog/zig-version-tag-check@v1.72.0
     inputs:
       tags: [container-build, linux, amd64]
 
